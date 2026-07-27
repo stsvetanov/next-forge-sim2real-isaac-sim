@@ -119,13 +119,15 @@ cd /data/isaac-sim/isaac-sim-6.0.1
 
 ## Project setup
 
-Place the USD asset where the scripts expect it, or provide its location through an environment variable:
+The `Task_Board_physics.usd` asset ships inside this repository. `taskboard_franka_press.py` resolves it **relative to the script location** (`Path(__file__)`), so a normal checkout runs without setting any asset variable — regardless of the current working directory.
+
+Set `TASKBOARD_USD` only to point at an alternative task-board asset:
 
 ```bash
-# Default location checked by the scripts:
-# /data/eurobin/Task_Board_physics.usd
+# Optional: use a different task-board USD (absolute path recommended).
+export TASKBOARD_USD=/absolute/path/to/alternative_board.usd
 
-export TASKBOARD_USD=/path/to/Task_Board_physics.usd
+# Optional: choose where CSV logs are written (defaults to the current directory).
 export TASKBOARD_LOG_DIR=/path/to/logs
 ```
 
@@ -133,11 +135,25 @@ export TASKBOARD_LOG_DIR=/path/to/logs
 
 ## 1. Franka robot demo
 
-Run the manipulation sequence with Isaac Sim 6.0.1:
+Run the manipulation sequence with Isaac Sim 6.0.1. No environment variable is required — the task-board asset is loaded from the repository automatically:
 
 ```bash
 cd /data/eurobin/next-forge-sim2real-isaac-sim
 /data/isaac-sim/isaac-sim-6.0.1/python.sh taskboard_franka_press.py
+```
+
+The script may also be launched from any directory by its absolute path; the asset still resolves to the repository copy:
+
+```bash
+/data/isaac-sim/isaac-sim-6.0.1/python.sh \
+  /data/eurobin/next-forge-sim2real-isaac-sim/taskboard_franka_press.py
+```
+
+To load a different task-board asset, set `TASKBOARD_USD` (optional override):
+
+```bash
+TASKBOARD_USD=/absolute/path/to/alternative_board.usd \
+  /data/isaac-sim/isaac-sim-6.0.1/python.sh taskboard_franka_press.py
 ```
 
 The Franka robot executes:

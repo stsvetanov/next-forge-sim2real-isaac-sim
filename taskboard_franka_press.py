@@ -32,6 +32,7 @@ import csv
 import math
 import os
 from datetime import datetime
+from pathlib import Path
 
 from isaacsim import SimulationApp
 
@@ -104,10 +105,19 @@ except Exception as exc:  # noqa: E402
     HAVE_CONTACT_REPORTS = False
     CONTACT_IMPORT_ERROR = exc
 
-# ============================ EDIT THIS =====================================
-# You can override this without editing the file:
-#   TASKBOARD_USD=/data/eurobin/Task_Board_physics.usd ./python.sh taskboard_franka_press.py
-BOARD_USD = os.environ.get("TASKBOARD_USD", "/data/eurobin/Task_Board_physics.usd")
+# ============================================================================
+# Task-board USD asset.
+#
+# The asset ships inside this repository, so by default it is resolved relative
+# to THIS script's location (__file__) -- not the current working directory, a
+# machine-specific absolute path, or the Isaac Sim install.  A normal checkout
+# therefore runs without setting any environment variable.
+#
+# Set TASKBOARD_USD only to point at an alternative task-board asset, e.g.:
+#   TASKBOARD_USD=/absolute/path/to/alternative_board.usd \
+#       /data/isaac-sim/isaac-sim-6.0.1/python.sh taskboard_franka_press.py
+REPO_DIR = Path(__file__).resolve().parent
+DEFAULT_BOARD_USD = REPO_DIR / "Task_Board_physics.usd"
 # ============================================================================
 
 BOARD_POS = np.array([0.45, 0.0, 0.0795])
@@ -1038,15 +1048,42 @@ def lerp(a, b, t):
     return np.asarray(a, dtype=float) * (1.0 - t) + np.asarray(b, dtype=float) * t
 
 
-def resolve_board_usd():
-    """Use the configured USD path, or the uploaded sandbox copy if present."""
-    if os.path.exists(BOARD_USD):
-        return BOARD_USD
-    uploaded_copy = "/mnt/data/Task_Board_physics.usd"
-    if os.path.exists(uploaded_copy):
-        log(f"BOARD_USD not found at {BOARD_USD}; using uploaded copy {uploaded_copy}")
-        return uploaded_copy
-    return BOARD_USD
+def resolve_board_usd() -> str:
+    """Resolve the task-board USD asset deterministically.
+
+    Preference order:
+      1. TASKBOARD_USD, if set -- an explicit override for an alternative asset;
+      2. the repository-local default next to this script (Path(__file__)).
+
+    The path is never guessed: no unrelated directory is searched and no
+    "first *.usd found" heuristic is used.  A missing file fails immediately
+    with a diagnostic identifying the resolved path and where it came from.
+    """
+    configured_path = os.environ.get("TASKBOARD_USD")
+
+    if configured_path:
+        board_path = Path(configured_path).expanduser()
+        source = "TASKBOARD_USD override"
+    else:
+        board_path = DEFAULT_BOARD_USD
+        source = "repository-local default"
+
+    board_path = board_path.resolve()
+
+    if not board_path.is_file():
+        raise FileNotFoundError(
+            "Task-board USD asset was not found.\n"
+            f"Resolved path: {board_path}\n"
+            f"Path source: {source}\n"
+            f"Repository directory: {REPO_DIR}\n"
+            "Set TASKBOARD_USD to an existing USD file only when using "
+            "an alternative task-board asset."
+        )
+
+    log(f"board USD source: {source}")
+    log(f"board USD path: {board_path}")
+
+    return str(board_path)
 
 
 def main():
