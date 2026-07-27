@@ -47,16 +47,14 @@ The original implementation and commands for Isaac Sim 5.1 are retained below fo
 
 The demos are standalone Isaac Sim applications and must be launched with Isaac Sim's bundled Python rather than the system Python.
 
-```bash
-ISAAC_SIM_PATH=/data/isaac-sim/isaac-sim-6.0.1
-$ISAAC_SIM_PATH/python.sh /path/to/script.py
-```
 
 ## Isaac Sim 6.0.1 installation
 
 Download and extract Isaac Sim 6.0.1, then run its post-installation script:
 
 ```bash
+wget https://downloads.isaacsim.nvidia.com/isaac-sim-standalone-6.0.1-linux-x86_64.zip
+unzip isaac-sim-standalone-6.0.0-linux-x86_64.zip -d /data/isaac-sim/isaac-sim-6.0.1/
 cd /data/isaac-sim/isaac-sim-6.0.1
 ./post_install.sh
 ```
@@ -93,26 +91,6 @@ Torch CUDA:   12.8
 NCCL package: 2.28.9
 CUDA usable:  True
 GPU:          NVIDIA GeForce RTX 4090
-```
-
-Verify the installation:
-
-```bash
-/data/isaac-sim/isaac-sim-6.0.1/python.sh - <<'PY'
-import importlib.metadata
-import torch
-
-print("Torch path:   ", torch.__file__)
-print("Torch:        ", torch.__version__)
-print("Torch CUDA:   ", torch.version.cuda)
-print("NCCL package: ", importlib.metadata.version("nvidia-nccl-cu12"))
-print("CUDA usable:  ", torch.cuda.is_available())
-
-if torch.cuda.is_available():
-    print("GPU:          ", torch.cuda.get_device_name(0))
-    x = torch.rand((1024, 1024), device="cuda")
-    print("GPU test:     ", (x @ x).mean().item())
-PY
 ```
 
 ### Optional TorchVision compatibility fix
@@ -236,25 +214,10 @@ Expected output includes the ROS 2 bridge startup and an active task-board node:
 [twin] ROS 2 node 'taskboard_twin' active on /task_board/{red_button,blue_button,slider,door}
 ```
 
-Verify that Isaac Sim's Python can import Jazzy `rclpy`:
-
-```bash
-source /opt/ros/jazzy/setup.bash
-
-/data/isaac-sim/isaac-sim-6.0.1/python.sh - <<'PY'
-import sys
-import rclpy
-
-print("Python:", sys.version)
-print("rclpy:", rclpy.__file__)
-PY
-```
-
 ### Terminal 2 — inspect the ROS 2 topics
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-
 ros2 topic list
 ros2 topic echo /task_board/blue_button
 ```
