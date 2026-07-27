@@ -161,15 +161,32 @@ The Franka robot executes:
 - ST1 — press the blue button;
 - ST2 — move the slider to a target position;
 - ST3 — release the pin and retrieve the `Probe` from its holder;
-- ST4 — move the probe to the door and push it open.
+- ST4 — grasp the cover handle nut and pull the hinged cover open.
 
-The board components use PhysX joints, including the spring-loaded button, prismatic slider, and bounded revolute door. PhysX contact pairs are logged to:
+The board components use PhysX joints, including the spring-loaded button, prismatic slider, and the cover hinge. PhysX contact pairs are logged to:
 
 ```text
 taskboard_contacts_press_then_slider_<timestamp>.csv
 ```
 
 Useful parameters near the top of the script include `BOARD_POS`, `DOOR_OPEN_DEG`, and the `D_ST*` phase durations.
+
+> **Startup camera framing.** The viewport opens already framed on the task board
+> and robot (an oblique close view) instead of the default distant view, so no
+> manual zooming is needed. Override with `TASKBOARD_CAMERA_EYE="x,y,z"` and/or
+> `TASKBOARD_CAMERA_TARGET="x,y,z"` (defaults are derived from the board pose).
+> Set `TASKBOARD_SHOTS=<dir>` to save startup/ST4 validation screenshots.
+
+> **ST4 is physically contact-driven.** The cover hinge is a *free*, lightly
+> damped revolute joint with **no** opening drive target — the state machine
+> never commands the hinge. In ST4 the Franka returns to a home configuration,
+> approaches and grasps the handle nut, and only begins the hinge-consistent
+> opening arc **after real PhysX contact is confirmed** (contact report on the
+> cover rigid body). The cover rotates purely as a physical consequence of the
+> grasp. A safety check asserts the cover stays closed until contact is acquired,
+> and ST4 reports SUCCESS/FAILED from the *measured* cover angle — it never
+> teleports the hinge open. (An earlier version drove the hinge open on a timer,
+> which looked telekinetic; that autonomous drive was removed.)
 
 > **Asset correction (cover handle):** the task-board USD was corrected so the
 > cover handle nut (`tn__DoorHandleNut_nDB`) is part of the hinged cover
