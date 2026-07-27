@@ -1,178 +1,265 @@
-# next-forge-sim2real-isaac-sim
+# NEXT-FORGE Sim-to-Real Task-Board Digital Twin
 
-Isaac Sim digital-twin and manipulation demos for the **Robothon TBv2023 task
-board**, part of the NEXT-FORGE sim-to-real work. The board CAD (Onshape →
-baked USD) is driven three ways:
+NVIDIA Isaac Sim digital-twin and manipulation demos for the Robothon TBv2023 task board, developed as part of the NEXT-FORGE sim-to-real work.
 
-1. a **Franka robot** that performs the task-board sequence (press button → move
-   slider → grab probe → open door),
-2. a **keyboard digital twin** that mirrors the *physical* board's sensor events
-   in the simulator, and
-3. a **ROS 2-enabled digital twin** that publishes/subscribes task-board sensor
-   states through Isaac Sim's internal ROS 2 Jazzy bridge over DDS.
+The repository demonstrates three complementary modes:
+
+1. a Franka robot performing a task-board sequence: press a button, move the slider, retrieve the probe, and open the door;
+2. a keyboard-driven digital twin that reproduces physical sensor events in simulation; and
+3. a ROS 2-enabled digital twin that publishes and receives task-board states over DDS.
+
+## Compatibility
+
+### Recommended
+
+Use **NVIDIA Isaac Sim 6.0 or later**. The current repository has been tested successfully with:
+
+- Isaac Sim 6.0.1;
+- Ubuntu 24.04.4 with kernel `7.0.0-28-generic`;
+- NVIDIA driver 595.84;
+- ROS 2 Jazzy;
+- Python 3.12 supplied by Isaac Sim;
+- PyTorch 2.11.0 with CUDA 12.8;
+- an NVIDIA GeForce RTX 4090.
+
+The tested Isaac Sim 6.0.1 configuration starts the RTX renderer, runs the task-board simulation, loads ROS 2 Jazzy, and exchanges task-board states through DDS.
+
+### Legacy Isaac Sim 5.1
+
+The original implementation and commands for Isaac Sim 5.1 are retained below for reproducibility. However, 5.1 is no longer the recommended configuration. On newer systems and NVIDIA driver branches, Isaac Sim 5.1 may fail during RTX renderer startup even when the same project works with Isaac Sim 6.0.1.
 
 ## Contents
 
-| File | What it is |
-| --- | --- |
-| `Task_Board_physics.usd` | The baked task-board asset (flattened, in **meters**, Z-up, ~290×184×108 mm, materials baked in). Both scripts reference it. |
-| `taskboard_franka_press_c3_fixed.py` | Robot demo: a Franka manipulates the board through ST1–ST4. (Latest of the `taskboard_franka_press_*.py` iterations.) |
-| `taskboard_twin_keyboard.py` | Keyboard/ROS 2-driven digital twin: the board reflects external sensor events and logs them. No robot. |
+| File | Description |
+|---|---|
+| `Task_Board_physics.usd` | Baked task-board asset, flattened in meters, Z-up, approximately 290 × 184 × 108 mm, with materials included. |
+| `taskboard_franka_press.py` | Franka manipulation demo covering the ST1–ST4 task sequence. |
+| `taskboard_twin_keyboard.py` | Keyboard- and ROS 2-driven digital twin that reflects external sensor events and writes an event log. |
+| `taskboard_ros_publisher.py` | Helper ROS 2 publisher for interactive and one-shot testing of the task-board topics. |
 
 ## Requirements
 
-- **NVIDIA Isaac Sim 5.1** (standalone Python).
-- An NVIDIA RTX GPU.
-- The `Task_Board_physics.usd` asset from this repo.
-- Optional, for external topic inspection/control: **ROS 2 Jazzy** in a separate terminal.
+- NVIDIA Isaac Sim 6.0 or later; 6.0.1 is the tested and recommended version.
+- NVIDIA RTX GPU.
+- The `Task_Board_physics.usd` asset included in this repository.
+- ROS 2 Jazzy for DDS topic inspection and external control.
+- PyTorch 2.11.0 with a compatible CUDA and NCCL package set when PyTorch is required by the Isaac Sim installation.
 
-Both scripts are standalone Isaac apps, so they are launched with Isaac's
-bundled Python, not the system one:
+The demos are standalone Isaac Sim applications and must be launched with Isaac Sim's bundled Python rather than the system Python.
 
 ```bash
-cd /path/to/isaac-sim        # the folder containing python.sh
-/python.sh /path/to/script.py
+ISAAC_SIM_PATH=/data/isaac-sim/isaac-sim-6.0.1
+$ISAAC_SIM_PATH/python.sh /path/to/script.py
 ```
 
-To install Isaac Sim.
-Download Isaac Sim 5.1.0 for your platform to the Downloads folder and Unzip it. (/data/isaac-sim-5.1/ in this example)
+## Isaac Sim 6.0.1 installation
+
+Download and extract Isaac Sim 6.0.1, then run its post-installation script:
 
 ```bash
-cd /data/isaac-sim-5.1
-and run
+cd /data/isaac-sim/isaac-sim-6.0.1
 ./post_install.sh
 ```
 
-## Setup
+### PyTorch and NCCL compatibility fix
 
-Place the USD where the scripts expect it, or point them at it with an env var:
+This is a **PyTorch/NCCL fix, not a TensorFlow fix**.
+
+A user-level PyTorch 2.9.0 installation with NCCL 2.27.5 caused the deprecated Isaac extension `omni.isaac.ml_archive` to fail with:
+
+```text
+libtorch_cuda.so: undefined symbol: ncclDevCommCreate
+```
+
+The issue was resolved by replacing the older user-level packages with the Isaac Sim 6.0-compatible PyTorch 2.11 CUDA 12.8 build:
 
 ```bash
-# default location the scripts look for:
-#   /data/eurobin/Task_Board_physics.usd
-# or override:
+cd /data/isaac-sim/isaac-sim-6.0.1
+
+./python.sh -m pip install \
+  --user \
+  --upgrade \
+  --force-reinstall \
+  --no-cache-dir \
+  torch==2.11.0 \
+  --index-url https://download.pytorch.org/whl/cu128
+```
+
+The tested working environment reported:
+
+```text
+Torch:        2.11.0+cu128
+Torch CUDA:   12.8
+NCCL package: 2.28.9
+CUDA usable:  True
+GPU:          NVIDIA GeForce RTX 4090
+```
+
+Verify the installation:
+
+```bash
+/data/isaac-sim/isaac-sim-6.0.1/python.sh - <<'PY'
+import importlib.metadata
+import torch
+
+print("Torch path:   ", torch.__file__)
+print("Torch:        ", torch.__version__)
+print("Torch CUDA:   ", torch.version.cuda)
+print("NCCL package: ", importlib.metadata.version("nvidia-nccl-cu12"))
+print("CUDA usable:  ", torch.cuda.is_available())
+
+if torch.cuda.is_available():
+    print("GPU:          ", torch.cuda.get_device_name(0))
+    x = torch.rand((1024, 1024), device="cuda")
+    print("GPU test:     ", (x @ x).mean().item())
+PY
+```
+
+### Optional TorchVision compatibility fix
+
+If an older TorchVision package remains after upgrading PyTorch, importing it may fail with:
+
+```text
+RuntimeError: operator torchvision::nms does not exist
+```
+
+Install the package versions paired with PyTorch 2.11:
+
+```bash
+cd /data/isaac-sim/isaac-sim-6.0.1
+
+./python.sh -m pip uninstall -y torchvision torchaudio
+
+./python.sh -m pip install \
+  --user \
+  --no-cache-dir \
+  --no-deps \
+  torchvision==0.26.0 \
+  torchaudio==2.11.0 \
+  --index-url https://download.pytorch.org/whl/cu128
+```
+
+## Project setup
+
+Place the USD asset where the scripts expect it, or provide its location through an environment variable:
+
+```bash
+# Default location checked by the scripts:
+# /data/eurobin/Task_Board_physics.usd
+
 export TASKBOARD_USD=/path/to/Task_Board_physics.usd
-export TASKBOARD_LOG_DIR=/path/to/logs   # where CSV logs are written
+export TASKBOARD_LOG_DIR=/path/to/logs
 ```
 
 `TASKBOARD_LOG_DIR` defaults to the current working directory.
 
-## 1. Robot demo — `taskboard_franka_press.py`
+## 1. Franka robot demo
+
+Run the manipulation sequence with Isaac Sim 6.0.1:
 
 ```bash
-/data/isaac-sim-5.1/python.sh taskboard_franka_press.py
+cd /data/eurobin/next-forge-sim2real-isaac-sim
+/data/isaac-sim/isaac-sim-6.0.1/python.sh taskboard_franka_press.py
 ```
 
-A Franka with a closed gripper holding a red pin runs the sequence:
+The Franka robot executes:
 
-- **ST1** – press the blue button.
-- **ST2** – drag the slider to a target position.
-- **ST3** – drop the pin and grasp the real `Probe` part out of its holder.
-- **ST4** – carry the probe to the door and push it open (damped, bounded hinge).
+- ST1 — press the blue button;
+- ST2 — move the slider to a target position;
+- ST3 — release the pin and retrieve the `Probe` from its holder;
+- ST4 — move the probe to the door and push it open.
 
-The board parts move through real PhysX joints (spring-loaded button, prismatic
-slider, revolute door), and every PhysX contact pair is logged to
-`taskboard_contacts_press_then_slider_<timestamp>.csv` in `TASKBOARD_LOG_DIR`.
-
-Common things to tune (top of the file): `BOARD_POS` (board placement),
-`DOOR_OPEN_DEG` (negate it if the door opens the wrong way), and the `D_ST*`
-phase durations that set the timeline pacing.
-
-## 2. Keyboard digital twin — `taskboard_twin_keyboard.py`
-
-```bash
-/data/isaac-sim-5.1/python.sh taskboard_twin_keyboard.py
-```
-
-Loads the board **without a robot** and turns the red button, blue button,
-slider, and door into parts you drive from the keyboard. Click the viewport so
-it has focus, then:
-
-| Key | Action |
-| --- | --- |
-| `1` / `2` | red / blue button (hold = pressed, release = up) |
-| `Left` / `Right` | slide the slider (−Y / +Y) |
-| `Up` / `Down` | open / close the door |
-| `R` | reset all sensors to rest |
-| `H` | print the key map |
-| `Esc` | quit |
-
-Every sensor change is printed and written to `taskboard_twin_events.csv`
-(`timestamp, sensor, value, note`) in `TASKBOARD_LOG_DIR` — the `timestamp → event`
-shape a recorder needs.
-
-Tunables (top of the file): `DOOR_OPEN_DEG` (negate to flip door direction),
-`SLIDER_STEP` (jump per key press), and `SLIDER_RAMP` / `DOOR_RAMP` (motion
-smoothing).
-
-## 3. ROS 2 integration — Isaac Sim internal Jazzy bridge
-
-`taskboard_twin_keyboard.py` also starts a ROS 2 node named `taskboard_twin` when
-Isaac's ROS 2 bridge can be loaded. The node publishes and subscribes to the
-following task-board topics:
-
-| Topic | Type | Meaning |
-| --- | --- | --- |
-| `/task_board/red_button` | `std_msgs/msg/Bool` | red button pressed/released |
-| `/task_board/blue_button` | `std_msgs/msg/Bool` | blue button pressed/released |
-| `/task_board/slider` | `std_msgs/msg/Float32` | slider position, normalized `0.0..1.0` |
-| `/task_board/door` | `std_msgs/msg/Float32` | door state, normalized `0.0..1.0` |
-
-The keyboard publishes to these topics, and the same script subscribes to them.
-This keeps the digital-twin update path identical for keyboard events, ROS 2 test
-messages, and later micro-ROS board messages.
-
-### Terminal 1 — run Isaac Sim digital twin
-
-Run Isaac Sim in a terminal where **ROS 2 Jazzy is not sourced**:
-
-```bash
-cd /data/eurobin/next-forge-sim2real-isaac-sim/
-export LD_LIBRARY_PATH=/data/isaac-sim-5.1/exts/isaacsim.ros2.bridge/jazzy/lib:$LD_LIBRARY_PATH
-/data/isaac-sim-5.1/python.sh taskboard_twin_keyboard.py
-```
-
-Do **not** run `source /opt/ros/jazzy/setup.bash` in this terminal. Isaac Sim uses
-its own Python and its own Jazzy bridge libraries. The external ROS 2 tools can
-run in another terminal; communication is established through DDS.
-
-Expected startup lines include:
+The board components use PhysX joints, including the spring-loaded button, prismatic slider, and bounded revolute door. PhysX contact pairs are logged to:
 
 ```text
-[ext: isaacsim.ros2.bridge-4.12.4] startup
-Attempting to load internal rclpy for ROS Distro: jazzy
-rclpy loaded
-[twin] ROS 2 enabled via Isaac internal libraries
-[twin] ROS 2 node 'taskboard_twin' active on /task_board/{red_button,blue_button,slider,door}
+taskboard_contacts_press_then_slider_<timestamp>.csv
 ```
 
-### Terminal 2 — inspect ROS 2 topics
+Useful parameters near the top of the script include `BOARD_POS`, `DOOR_OPEN_DEG`, and the `D_ST*` phase durations.
 
-Use a normal ROS 2 Jazzy terminal for ROS tools:
+## 2. Keyboard digital twin
+
+Launch the task-board digital twin:
+
+```bash
+cd /data/eurobin/next-forge-sim2real-isaac-sim
+/data/isaac-sim/isaac-sim-6.0.1/python.sh taskboard_twin_keyboard.py
+```
+
+Click the Isaac Sim viewport so that it has keyboard focus.
+
+| Key | Action |
+|---|---|
+| `1` / `2` | Hold and release the red or blue button. |
+| `Left` / `Right` | Move the slider in the −Y or +Y direction. |
+| `Up` / `Down` | Open or close the door. |
+| `R` | Reset all sensors to their resting state. |
+| `H` | Print the keyboard controls. |
+| `Esc` | Exit the application. |
+
+Every state change is printed and written to `taskboard_twin_events.csv` using the fields:
+
+```text
+timestamp, sensor, value, note
+```
+
+Useful parameters include `DOOR_OPEN_DEG`, `SLIDER_STEP`, `SLIDER_RAMP`, and `DOOR_RAMP`.
+
+## 3. ROS 2 integration with Isaac Sim 6.0.1
+
+`taskboard_twin_keyboard.py` starts a ROS 2 node named `taskboard_twin` when ROS 2 Jazzy is available.
+
+| Topic | Type | Meaning |
+|---|---|---|
+| `/task_board/red_button` | `std_msgs/msg/Bool` | Red button pressed or released. |
+| `/task_board/blue_button` | `std_msgs/msg/Bool` | Blue button pressed or released. |
+| `/task_board/slider` | `std_msgs/msg/Float32` | Slider position normalized to `0.0..1.0`. |
+| `/task_board/door` | `std_msgs/msg/Float32` | Door position normalized to `0.0..1.0`. |
+
+The same topic interface is used for keyboard events, ROS 2 test messages, and future micro-ROS messages from the physical task board.
+
+### Terminal 1 — run the digital twin
+
+The recommended tested configuration uses the native ROS 2 Jazzy environment:
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-ros2 topic list
+
+cd /data/eurobin/next-forge-sim2real-isaac-sim
+/data/isaac-sim/isaac-sim-6.0.1/python.sh taskboard_twin_keyboard.py
 ```
 
-Expected topics:
+Expected output includes the ROS 2 bridge startup and an active task-board node:
 
 ```text
-/parameter_events
-/rosout
-/task_board/blue_button
-/task_board/door
-/task_board/red_button
-/task_board/slider
+[ext: isaacsim.ros2.bridge-5.1.2] startup
+[twin] ROS 2 node 'taskboard_twin' active on /task_board/{red_button,blue_button,slider,door}
 ```
 
-Echo a button topic:
+Verify that Isaac Sim's Python can import Jazzy `rclpy`:
 
 ```bash
+source /opt/ros/jazzy/setup.bash
+
+/data/isaac-sim/isaac-sim-6.0.1/python.sh - <<'PY'
+import sys
+import rclpy
+
+print("Python:", sys.version)
+print("rclpy:", rclpy.__file__)
+PY
+```
+
+### Terminal 2 — inspect the ROS 2 topics
+
+```bash
+source /opt/ros/jazzy/setup.bash
+
+ros2 topic list
 ros2 topic echo /task_board/blue_button
 ```
 
-When pressing/releasing key `2` in Isaac Sim, you should see:
+Pressing and releasing key `2` in the Isaac Sim viewport produces messages such as:
 
 ```text
 data: true
@@ -181,7 +268,7 @@ data: false
 ---
 ```
 
-You can also publish test messages from Terminal 2:
+You can also publish external test states:
 
 ```bash
 ros2 topic pub --once /task_board/blue_button std_msgs/msg/Bool "{data: true}"
@@ -190,14 +277,14 @@ ros2 topic pub --once /task_board/slider std_msgs/msg/Float32 "{data: 0.9}"
 ros2 topic pub --once /task_board/door std_msgs/msg/Float32 "{data: 1.0}"
 ```
 
-Or use the helper publisher script for repeated manual testing:
+Or use the helper publisher:
 
 ```bash
 source /opt/ros/jazzy/setup.bash
 python3 taskboard_ros_publisher.py --interactive
 ```
 
-Useful one-shot examples:
+One-shot examples:
 
 ```bash
 python3 taskboard_ros_publisher.py --pulse-red
@@ -207,11 +294,54 @@ python3 taskboard_ros_publisher.py --slider 0.9
 python3 taskboard_ros_publisher.py --door 1.0
 ```
 
+## Legacy Isaac Sim 5.1 instructions
+
+The original 5.1 launch method uses Isaac Sim's internal Jazzy libraries in a terminal where the system ROS installation is not sourced:
+
+```bash
+cd /data/eurobin/next-forge-sim2real-isaac-sim
+
+export LD_LIBRARY_PATH=/data/isaac-sim-5.1/exts/isaacsim.ros2.bridge/jazzy/lib:$LD_LIBRARY_PATH
+/data/isaac-sim-5.1/python.sh taskboard_twin_keyboard.py
+```
+
+Use a second terminal for the system ROS 2 command-line tools:
+
+```bash
+source /opt/ros/jazzy/setup.bash
+ros2 topic list
+ros2 topic echo /task_board/blue_button
+```
+
+Isaac Sim 5.1 remains documented for reproducibility, but Isaac Sim 6.0 or later is recommended for current deployments.
+
+## Troubleshooting
+
+### `libtorch_cuda.so: undefined symbol: ncclDevCommCreate`
+
+A conflicting user-level PyTorch/NCCL installation is being loaded. Reinstall PyTorch 2.11.0 with the CUDA 12.8 wheel as shown in the compatibility-fix section.
+
+### `RuntimeError: operator torchvision::nms does not exist`
+
+TorchVision does not match the installed PyTorch version. Use TorchVision 0.26.0 with PyTorch 2.11.0.
+
+### `ModuleNotFoundError: No module named 'rclpy'`
+
+Source ROS 2 Jazzy before launching Isaac Sim 6.0.1:
+
+```bash
+source /opt/ros/jazzy/setup.bash
+```
+
+Then confirm the import with Isaac Sim's `python.sh`.
+
+### RTX renderer crash under Isaac Sim 5.1
+
+If Isaac Sim 5.1 crashes inside RTX libraries during application startup, test the same project with Isaac Sim 6.0.1. On the tested machine, 6.0.1 ran successfully with the same RTX 4090, kernel, and NVIDIA driver environment that caused 5.1 to fail.
+
 ## Notes
 
-- The USD is already scaled to meters with `metersPerUnit = 1.0`; don't re-scale it.
-- If a script can't find the asset it prints the path it tried — check
-  `TASKBOARD_USD`.
-- For ROS 2, keep the Isaac Sim terminal and the external ROS 2 terminal separate:
-  Isaac Sim uses internal Jazzy libraries, while the external terminal uses the
-  system `/opt/ros/jazzy` installation.
+- The USD asset already uses `metersPerUnit = 1.0`; do not scale it again.
+- If a script cannot find the board asset, check `TASKBOARD_USD`.
+- The ROS 2 state interface is intentionally shared by keyboard input, external DDS messages, and future physical-board integration.
+- CSV event logging provides a simple timestamped record for replay, validation, and sim-to-real analysis.
