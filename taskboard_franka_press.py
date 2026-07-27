@@ -546,26 +546,27 @@ PROBE_GRASP_YAW_DEG = 90.0
 PROBE_PULL_VECTOR = np.array([0.0, 0.075, 0.0])
 PROBE_LIFT_VECTOR = np.array([0.0, 0.0, 0.105])
 
-# The door hinges along the board X axis at its -Y edge and swings UP. If it
-# opens the wrong way in your scene, negate DOOR_OPEN_DEG.
-DOOR_OPEN_DEG = 70.0             # HAND arc sweep (deg); the door FOLLOWS physically
-DOOR_OPEN_SUCCESS_DEG = 20.0     # measured door angle needed to call ST4 a success
-                                 # (a >=20 deg contact-driven cover lift is clearly "open")
-DOOR_ANGLE_PRECONTACT_TOL_DEG = 4.0  # door must stay within this of closed before contact
-
-# ST4 is contact-driven.  The hinge is a FREE (undriven) revolute joint, so the
-# cover only rotates when the robot physically grasps the handle nut and moves
-# it along the hinge arc.  Nothing in the state machine commands the hinge.
-HANDLE_GRASP_SQUEEZE = 0.0045    # close fingers well inside the nut half-width for a firm grip
-HANDLE_GRASP_MIN_HALF = 0.0028   # never command the fingers below this (avoid overclosing)
-HANDLE_PREGRASP_MARGIN = 0.003   # pre-grasp finger half-opening = nut_half + this, so the
-                                 # fingers descend just BESIDE the nut (not onto the wide cover)
-HANDLE_GRASP_Z_DROP = 0.001      # grasp near the nut centre so the pads cover the nut sides
-HANDLE_GRIP_FRICTION = 3.0       # high finger/nut friction so the grip can drag the cover open
-HANDLE_CONTACT_STREAK = 3        # consecutive contact-report steps to accept contact
-HANDLE_CONTACT_MIN_IMPULSE = 1e-5  # require a real (non-zero) normal impulse, not a graze
+# The door hinges along the board X axis at its -Y edge and swings UP.
+#
+# ST4 is a TOOL-ASSISTED lever open (Webots TBv2023 style) using the PROBE the
+# robot retrieved in ST3: the Franka slides the held probe tip under the cover's
+# free (+Y) edge; once the tip is within ENGAGE_DISTANCE a TEMPORARY
+# UsdPhysics.FixedJoint attaches the Door rigid body to the moving gripper link
+# (panda_hand).  The arm then rotates rigidly about the real hinge axis, prying
+# the cover UP PAST VERTICAL (>90 deg).  The Door has GRAVITY ENABLED and a 110
+# deg hinge limit, so once past ~90 deg gravity carries it to the open limit and
+# it stays open after the probe detaches.  Nothing ever commands the hinge
+# angle/drive/transform directly.
+DOOR_OPEN_DEG = 100.0            # HAND rotation about the hinge (deg); cover FOLLOWS
+                                 # (past 90 so gravity keeps it open after release)
+DOOR_HINGE_LIMIT_DEG = 110.0     # cover comes to rest against this open limit (gravity)
+DOOR_OPEN_SUCCESS_DEG = 90.0     # cover must be lifted past vertical to count as success
+DOOR_ANGLE_PREENGAGE_TOL_DEG = 5.0  # cover must stay within this of closed before attach
+ENGAGE_DISTANCE = 0.015          # attach only when probe tip is within 15 mm of the edge
 HINGE_DRIVE_DAMPING = 0.5        # light damping ONLY; there is NO opening position target
 HINGE_JOINT_FRICTION = 0.0       # optional joint friction (0 = none)
+RUNTIME_JOINTS_SCOPE = "/World/RuntimeJoints"
+PROBE_DOOR_JOINT_PATH = RUNTIME_JOINTS_SCOPE + "/ProbeDoorAttachment"
 
 # ---- Startup camera framing -------------------------------------------------
 # The viewport opens already framed on the board + robot instead of the default
@@ -575,23 +576,25 @@ HINGE_JOINT_FRICTION = 0.0       # optional joint friction (0 = none)
 # is supplied.  Defaults give a close oblique view over the robot's shoulder.
 CAMERA_EYE_OFFSET = np.array([-0.45, -0.62, 0.50])   # relative to board centre
 CAMERA_TARGET = np.array([0.42, 0.0, 0.085])          # ~board centre, biased to controls
+# ST4 uses a closer view centred on the door/hinge so the probe engagement and
+# the cover rotation are clearly visible and the contact point is not hidden.
+ST4_CAMERA_EYE = np.array([0.16, -0.33, 0.30])        # absolute world eye for ST4
+ST4_CAMERA_TARGET = np.array([0.40, 0.02, 0.10])      # ~door / hinge region
 
 
-def make_door_hinge(stage, door_prim, hinge_world, axis="X", open_deg=70.0):
-    """Bounded, damped revolute hinge on the real Door (push-to-open, no explode).
+def make_door_hinge(stage, door_prim, hinge_world, axis="X", open_deg=110.0):
+    """Free, damped revolute hinge on the real Door, WITH gravity enabled.
 
     Uses the corrected frame convention: localRot0 = identity (joint axis in
     world), localRot1 = inverse(door world rotation) so the door's own 180-deg
-    CAD rotation does not fight the joint (that mismatch is what exploded before).
-    The door is DRIVEN open by a damped angular drive, so it is reliable.
+    CAD rotation does not fight the joint.  There is NO opening drive target; the
+    cover only moves when the robot's temporary attachment drags it.  Gravity is
+    left ENABLED and the open limit is past vertical, so once the robot lifts the
+    cover past ~90 deg gravity carries it to the open limit and holds it there.
     """
     UsdPhysics.RigidBodyAPI.Apply(door_prim)
     UsdPhysics.MassAPI.Apply(door_prim).CreateMassAttr().Set(0.05)
-    try:
-        from pxr import PhysxSchema
-        PhysxSchema.PhysxRigidBodyAPI.Apply(door_prim).CreateDisableGravityAttr().Set(True)
-    except Exception as exc:
-        log(f"(could not disable gravity on door: {exc})")
+    # Gravity ENABLED (do not disable): needed so the cover stays open past 90 deg.
     for sub in Usd.PrimRange(door_prim):
         if sub.IsA(UsdGeom.Mesh):
             UsdPhysics.CollisionAPI.Apply(sub)
@@ -613,10 +616,10 @@ def make_door_hinge(stage, door_prim, hinge_world, axis="X", open_deg=70.0):
     lo, hi = (0.0, float(open_deg)) if open_deg >= 0 else (float(open_deg), 0.0)
     joint.CreateLowerLimitAttr().Set(lo)
     joint.CreateUpperLimitAttr().Set(hi)
-    # FREE hinge: mechanical limits + modest damping only.  Stiffness is 0 and
+    # FREE hinge: mechanical limits + light damping only.  Stiffness is 0 and
     # there is no opening position target, so the joint never pulls the cover
-    # open on its own -- it opens only when the robot drags the handle.  The
-    # lower limit (closed) plus disabled gravity keep it shut until touched.
+    # open on its own -- it opens only when the robot drags it.  Gravity holds it
+    # closed (against the lower limit) until the probe lifts it past vertical.
     drive = UsdPhysics.DriveAPI.Apply(joint.GetPrim(), "angular")
     drive.CreateTypeAttr().Set("force")
     drive.CreateStiffnessAttr().Set(0.0)
@@ -651,51 +654,52 @@ def quat_angle_deg(q0, q1):
     return math.degrees(2.0 * math.acos(dot))
 
 
-class DoorInteraction:
-    """Contact-driven cover opening: the robot grasps the handle nut and moves it
-    along the hinge arc.  Nothing here commands the hinge -- the door angle is
-    only ever MEASURED, and the opening motion is generated for the robot's TCP
-    from the real hinge geometry.
+def quat_mul(a, b):
+    """Hamilton product of two [w,x,y,z] quaternions."""
+    w1, x1, y1, z1 = a
+    w2, x2, y2, z2 = b
+    return np.array([
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+    ], dtype=float)
 
-    Responsibilities:
-      * arc target generation (grasp_tcp(theta));
-      * measuring the actual door angle from the Door rigid body;
-      * accepting robot<->door/handle contact from the PhysX contact report.
+
+def quat_about_axis(axis_unit, theta_rad):
+    """[w,x,y,z] quaternion for a rotation of ``theta`` about ``axis_unit``."""
+    k = normalized(axis_unit)
+    s = math.sin(theta_rad / 2.0)
+    return np.array([math.cos(theta_rad / 2.0), k[0] * s, k[1] * s, k[2] * s], dtype=float)
+
+
+class DoorInteraction:
+    """Tool-assisted cover opening (Webots TBv2023 style).
+
+    The robot brings the held probe tip to the cover's free edge.  Once
+    the tip is within ``ENGAGE_DISTANCE`` a TEMPORARY ``UsdPhysics.FixedJoint``
+    attaches the Door rigid body to the moving gripper link (``panda_hand``).
+    The arm then rotates rigidly about the real hinge axis, so the cover follows
+    as a physical consequence of the attachment plus its existing revolute hinge.
+
+    The hinge angle/drive/transform is NEVER commanded -- the cover angle is only
+    ever MEASURED (from the Door rigid body), and the opening path is generated
+    from the real hinge geometry.
     """
 
-    def __init__(self, door_path, handle_path, hinge_world, axis_unit,
-                 handle_center, nut_half_width, label="Door"):
+    def __init__(self, stage, door_path, hand_path, hinge_world, axis_unit,
+                 engage_point, label="Door"):
+        self.stage = stage
         self.door_path = str(door_path)
-        self.handle_path = str(handle_path)
+        self.hand_path = str(hand_path)
         self.hinge_world = np.asarray(hinge_world, dtype=float)
         self.axis_unit = normalized(axis_unit)
-        self.handle_center = np.asarray(handle_center, dtype=float)
-        self.nut_half_width = float(nut_half_width)
+        self.engage_point = np.asarray(engage_point, dtype=float)
         self.label = label
         # views / baseline (populated after world.reset())
         self.door_view = None
         self.baseline_quat = None
-        # contact tracking
-        self._robot_tokens = ("panda_leftfinger", "panda_rightfinger", "panda_hand")
-        self._hit_this_step = False
-        self._force_this_step = 0.0
-        self.contact_streak = 0
-        self.last_contact_force = 0.0
-        self.contact_acquired = False
-        self.armed = False  # only count contact once the grasp descent has started
-
-    def arm(self):
-        self.armed = True
-
-    @property
-    def grasp_half_opening(self):
-        return max(HANDLE_GRASP_MIN_HALF, self.nut_half_width - HANDLE_GRASP_SQUEEZE)
-
-    @property
-    def pregrasp_half_opening(self):
-        # Open only slightly wider than the nut so the fingers descend beside it
-        # rather than landing on the wide cover plate.
-        return self.nut_half_width + HANDLE_PREGRASP_MARGIN
+        self.attached = False
 
     def attach_views(self):
         """Create the door rigid-body view and record the closed-state pose."""
@@ -704,9 +708,7 @@ class DoorInteraction:
 
     def _read_quat(self):
         try:
-            poses = self.door_view.get_world_poses()
-            q = np.asarray(poses[1][0], dtype=float)  # [w, x, y, z]
-            return q
+            return np.asarray(self.door_view.get_world_poses()[1][0], dtype=float)
         except Exception:
             return None
 
@@ -718,38 +720,50 @@ class DoorInteraction:
             return 0.0
         return quat_angle_deg(self.baseline_quat, q)
 
-    def grasp_tcp(self, theta_deg):
-        """World TCP target so the closed fingers straddle the nut at ``theta``.
-
-        The grasp point is dropped slightly below the nut centre so the finger
-        pads (not just the tips) engage the nut before the arc lifts it.
-        """
-        grasp_point = self.handle_center - np.array([0.0, 0.0, HANDLE_GRASP_Z_DROP])
+    def engage_world(self, theta_deg):
+        """World position of the engagement feature after opening by ``theta``."""
         return rotate_about_axis(
-            grasp_point, self.hinge_world, self.axis_unit, math.radians(theta_deg))
+            self.engage_point, self.hinge_world, self.axis_unit, math.radians(theta_deg))
 
-    # ---- contact report integration ----
-    def note_contact(self, actor0, actor1, impulse_mag):
-        if not self.armed:
-            return
-        involves_robot = any(t in actor0 or t in actor1 for t in self._robot_tokens)
-        # handle_path is a child of door_path, so the door_path prefix covers both
-        involves_door = (self.door_path in actor0) or (self.door_path in actor1)
-        if involves_robot and involves_door:
-            self._hit_this_step = True
-            self._force_this_step = max(self._force_this_step, float(impulse_mag))
+    def remove_attachment(self):
+        """Remove the temporary fixed joint (leaves the door hinge intact)."""
+        jp = self.stage.GetPrimAtPath(PROBE_DOOR_JOINT_PATH)
+        if jp and jp.IsValid():
+            self.stage.RemovePrim(PROBE_DOOR_JOINT_PATH)
+        self.attached = False
 
-    def step_contact(self):
-        """Fold this step's contact reports into the streak / acquired flags."""
-        if self._hit_this_step and self._force_this_step >= HANDLE_CONTACT_MIN_IMPULSE:
-            self.contact_streak += 1
-            self.last_contact_force = self._force_this_step
-        else:
-            self.contact_streak = 0
-        if self.contact_streak >= HANDLE_CONTACT_STREAK:
-            self.contact_acquired = True
-        self._hit_this_step = False
-        self._force_this_step = 0.0
+    def create_attachment(self):
+        """Create a temporary FixedJoint(Door, panda_hand) from current world poses.
+
+        The two joint frames are authored from the current relative transform
+        (row-vector convention) so neither body jumps at creation.  Returns True
+        on success.
+        """
+        # Remove any stale joint from a prior run, and verify both bodies exist.
+        self.remove_attachment()
+        door_prim = self.stage.GetPrimAtPath(self.door_path)
+        hand_prim = self.stage.GetPrimAtPath(self.hand_path)
+        if not (door_prim and door_prim.IsValid() and hand_prim and hand_prim.IsValid()):
+            log("[ST4] cannot attach: Door or panda_hand prim missing")
+            return False
+        # Confirm the door is already governed by its revolute hinge.
+        if not self.stage.GetPrimAtPath(self.door_path + "/door_hinge").IsValid():
+            log("[ST4] cannot attach: door hinge not found")
+            return False
+        UsdGeom.Scope.Define(self.stage, RUNTIME_JOINTS_SCOPE)
+        xc = UsdGeom.XformCache()
+        w_door = xc.GetLocalToWorldTransform(door_prim)
+        w_hand = xc.GetLocalToWorldTransform(hand_prim)
+        rel = w_door * w_hand.GetInverse()   # door frame expressed in hand frame
+        joint = UsdPhysics.FixedJoint.Define(self.stage, PROBE_DOOR_JOINT_PATH)
+        joint.CreateBody0Rel().SetTargets([self.door_path])
+        joint.CreateBody1Rel().SetTargets([self.hand_path])
+        joint.CreateLocalPos0Attr().Set(Gf.Vec3f(0, 0, 0))
+        joint.CreateLocalRot0Attr().Set(Gf.Quatf(1, 0, 0, 0))
+        joint.CreateLocalPos1Attr().Set(Gf.Vec3f(*rel.ExtractTranslation()))
+        joint.CreateLocalRot1Attr().Set(Gf.Quatf(rel.ExtractRotationQuat()))
+        self.attached = True
+        return True
 
 
 class ProbeTool:
@@ -805,36 +819,6 @@ def make_material(stage, path, color, roughness=0.35):
     shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(float(roughness))
     mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
     return mat
-
-
-def make_physics_material(stage, path, mu):
-    """Create a high-friction physics material (used to let the gripper grip the nut)."""
-    mat = UsdShade.Material.Define(stage, path)
-    phys = UsdPhysics.MaterialAPI.Apply(mat.GetPrim())
-    phys.CreateStaticFrictionAttr().Set(float(mu))
-    phys.CreateDynamicFrictionAttr().Set(float(mu))
-    phys.CreateRestitutionAttr().Set(0.0)
-    try:
-        pm = PhysxSchema.PhysxMaterialAPI.Apply(mat.GetPrim())
-        pm.CreateFrictionCombineModeAttr().Set("max")
-    except Exception as exc:
-        log(f"(could not set friction combine mode: {exc})")
-    return mat
-
-
-def bind_physics_material(stage, root_path, material):
-    """Bind ``material`` (physics purpose) to every collider mesh under root."""
-    root = stage.GetPrimAtPath(root_path)
-    if not root or not root.IsValid():
-        return 0
-    count = 0
-    for prim in Usd.PrimRange(root):
-        if prim.IsA(UsdGeom.Mesh) or prim.HasAPI(UsdPhysics.CollisionAPI):
-            UsdShade.MaterialBindingAPI(prim).Bind(
-                material, bindingStrength=UsdShade.Tokens.weakerThanDescendants,
-                materialPurpose="physics")
-            count += 1
-    return count
 
 
 def attach_held_pin(stage, hand_path):
@@ -1258,20 +1242,16 @@ def gripper_opening_for_phase(phase, door=None):
         return GRIPPER_OPEN_HALF_OPENING
     if phase in ("ST3_GRASP", "ST3_PULL_RELEASE", "ST3_LIFT"):
         return GRIPPER_PROBE_HALF_OPENING
-    # ST4 handle grasp.  Approach/align/contact use a NARROW pre-grasp opening so
-    # the fingers descend just beside the nut (not onto the wide cover plate);
-    # grasp/open squeeze the nut; release/retreat open the fingers.
-    if phase in ("ST4_HOME", "ST4_APPROACH_HANDLE", "ST4_ALIGN_HANDLE", "ST4_CONTACT"):
-        return door.pregrasp_half_opening if door is not None else GRIPPER_OPEN_HALF_OPENING
-    if phase in ("ST4_GRASP", "ST4_OPEN"):
-        return door.grasp_half_opening if door is not None else GRIPPER_PROBE_HALF_OPENING
-    if phase in ("ST4_RELEASE", "ST4_RETREAT", "DONE"):
-        return GRIPPER_OPEN_HALF_OPENING
+    # ST4 keeps holding the retrieved probe (same closed gripper as for the pin).
     return GRIPPER_HALF_OPENING_FOR_PIN
 
 
 def tcp_for_tip_position(tip_world):
-    """TCP target so the held pin tip reaches tip_world."""
+    """TCP target so the held tool tip reaches tip_world.
+
+    Used for the pressing pin in ST1/ST2 and for the retrieved probe in ST4;
+    both point straight down and their working tip sits ~PIN_LEN below panda_hand.
+    """
     tip_world = np.asarray(tip_world, dtype=float)
     return np.array([tip_world[0], tip_world[1], tip_world[2] + TIP_BELOW_TCP], dtype=float)
 
@@ -1481,54 +1461,28 @@ def main():
         dr = bbox_range(stage, door_prim)
         dmn, dmx = dr.GetMin(), dr.GetMax()
         hinge_world = np.array([(dmn[0] + dmx[0]) / 2.0, dmn[1], (dmn[2] + dmx[2]) / 2.0])
-        make_door_hinge(stage, door_prim, hinge_world, axis="X", open_deg=DOOR_OPEN_DEG)
-        # Handle nut geometry (grasp point + nut width) from the reparented prim.
-        if handle_prim and handle_prim.IsValid():
-            hr = bbox_range(stage, handle_prim)
-            hmn, hmx = hr.GetMin(), hr.GetMax()
-            handle_center = np.array([(hmn[0] + hmx[0]) / 2.0,
-                                      (hmn[1] + hmx[1]) / 2.0,
-                                      (hmn[2] + hmx[2]) / 2.0])
-            nut_half = 0.5 * min(float(hmx[0] - hmn[0]), float(hmx[1] - hmn[1]))
-        else:
-            handle_center = np.array([(dmn[0] + dmx[0]) / 2.0, dmx[1] - 0.010,
-                                      (dmn[2] + dmx[2]) / 2.0])
-            nut_half = 0.008
+        # Gravity-enabled hinge with the open limit past vertical (110 deg).
+        make_door_hinge(stage, door_prim, hinge_world, axis="X",
+                        open_deg=DOOR_HINGE_LIMIT_DEG)
+        # Engagement point = the cover's FREE (+Y) edge, so the probe engages
+        # under the lip and pries it up (Webots-style), rather than pressing on
+        # the handle nut on top.
+        engage_point = np.array([(dmn[0] + dmx[0]) / 2.0, dmx[1] - 0.004,
+                                 dmx[2] + 0.001])
         door = DoorInteraction(
-            door_path=door_path, handle_path=(str(handle_prim.GetPath())
-                                              if handle_prim else door_path),
+            stage=stage, door_path=door_path, hand_path="/World/Franka/panda_hand",
             hinge_world=hinge_world, axis_unit=np.array([1.0, 0.0, 0.0]),
-            handle_center=handle_center, nut_half_width=nut_half, label="Door")
-        log(f"ST4 door hinge at world {np.round(hinge_world, 4)}, FREE hinge "
-            f"(damping={HINGE_DRIVE_DAMPING:.0f}, no open target)")
-        log(f"ST4 handle nut centre {np.round(handle_center, 4)} half-width "
-            f"{nut_half*1000:.1f}mm -> grasp finger {door.grasp_half_opening*1000:.1f}mm; "
-            f"open sweep {DOOR_OPEN_DEG:.0f}deg, success>= {DOOR_OPEN_SUCCESS_DEG:.0f}deg")
-        # High-friction physics material so the gripper can actually grip/drag the
-        # nut (physically justified: a knurled handle nut).  Bound to the nut now;
-        # bound to the fingers after the robot is created.
-        grip_mat = make_physics_material(stage, "/World/GripFrictionMat", HANDLE_GRIP_FRICTION)
-        if handle_prim and handle_prim.IsValid():
-            nb = bind_physics_material(stage, str(handle_prim.GetPath()), grip_mat)
-            log(f"ST4 grip friction {HANDLE_GRIP_FRICTION} (combine=max) bound to "
-                f"nut ({nb} colliders)")
+            engage_point=engage_point, label="Door")
+        log(f"ST4 door hinge at world {np.round(hinge_world, 4)}, FREE hinge, "
+            f"GRAVITY ON, open limit {DOOR_HINGE_LIMIT_DEG:.0f}deg (damping={HINGE_DRIVE_DAMPING})")
+        log(f"ST4 engagement point (cover free edge) at {np.round(engage_point, 4)}; "
+            f"engage<= {ENGAGE_DISTANCE*1000:.0f}mm, lift {DOOR_OPEN_DEG:.0f}deg (past 90), "
+            f"success>= {DOOR_OPEN_SUCCESS_DEG:.0f}deg")
     else:
         log("ST4 door: 'Door' prim not found; ST4 will hold instead")
-        grip_mat = None
 
     franka = FrankaControlAdapter(FRANKA_BACKEND, "/World/Franka")
     franka.create(world)
-    # Also try to bind the high-friction material to the gripper fingers.  The
-    # Franka finger colliders are not authored as USD meshes (PhysX builds them
-    # internally), so this is usually a no-op -- the nut-side friction with
-    # combine=max already governs the grip -- but it applies if a future USD
-    # exposes finger collider meshes.
-    if door is not None and grip_mat is not None:
-        fb = 0
-        for fpath in ("/World/Franka/panda_leftfinger", "/World/Franka/panda_rightfinger"):
-            fb += bind_physics_material(stage, fpath, grip_mat)
-        if fb:
-            log(f"ST4 grip friction also bound to gripper fingers ({fb} colliders)")
     log("=" * 56)
     log("Franka control backend diagnostics:")
     log(f"   Isaac Sim API backend : {franka.backend}")
@@ -1660,22 +1614,21 @@ def main():
         probe_grasp_w = probe_grasp_hover = probe_pull_w = probe_grasp_lift = None
         tip_offset = np.zeros(3)
 
-    # ST4 handle-grasp anchors (TCP == right_gripper frame, straddling the nut).
-    # The grasp TCP is the closed-state nut centre; opening targets are generated
-    # along the real hinge arc via door.grasp_tcp(theta).
+    # ST4 tool-assisted engagement anchors.  The held-probe TIP is driven to the
+    # cover feature (targets converted to TCP via tcp_for_tip_position).
     #
-    # IMPORTANT: ST4 is reached from the ST3 probe-lift configuration, in which
-    # the redundant 7-DOF arm settles in a pose the differential IK cannot lower
-    # onto the nut (it stalls several cm above/beside it).  We first route the
-    # hand through a canonical high, board-centred pre-position to RECONFIGURE
-    # the arm, after which the descent onto the nut converges reliably.
-    HANDLE_HOVER_H = 0.11    # hover above the nut before descending
-    HANDLE_CANON_TCP = np.array([0.35, 0.0, 0.30])  # arm-reconfigure pre-position
+    # ST4 is reached from the ST3 probe-lift configuration, in which the redundant
+    # 7-DOF arm settles in a pose the differential IK cannot lower onto the board.
+    # We first route the hand through a canonical high, board-centred pre-position
+    # to RECONFIGURE the arm, after which the descent onto the feature converges.
+    ST4_HOVER_H = 0.11                             # hover above the feature
+    ST4_CANON_TCP = np.array([0.35, 0.0, 0.30])    # arm-reconfigure pre-position (TCP)
     if door is not None:
-        handle_grasp_tcp = door.grasp_tcp(0.0)
-        handle_hover_tcp = handle_grasp_tcp + np.array([0.0, 0.0, HANDLE_HOVER_H])
+        engage_tip = door.engage_world(0.0)        # closed-state feature point (world)
+        engage_tcp = tcp_for_tip_position(engage_tip)
+        engage_hover_tcp = tcp_for_tip_position(engage_tip + np.array([0.0, 0.0, ST4_HOVER_H]))
     else:
-        handle_grasp_tcp = handle_hover_tcp = None
+        engage_tip = engage_tcp = engage_hover_tcp = None
 
     for _ in range(40):
         world.step(render=not CONFIG["headless"])
@@ -1701,7 +1654,7 @@ def main():
             log(f"     [diag {tag}] {exc}")
 
     state = {"step": 0, "phase": "INIT"}
-    contact_sub, contact_file = install_contact_logger(state, contact_monitor=door)
+    contact_sub, contact_file = install_contact_logger(state)
 
     # Timeline in simulation steps.
     D_ST1_APPROACH = 180
@@ -1716,15 +1669,17 @@ def main():
     D_ST3_GRASP = 90      # close fingers before scripted attach
     D_ST3_PULL = 180      # pull along probe axis to release from the holder
     D_ST3_LIFT = 140      # lift the released probe clear of the board
-    # ST4 is a contact-driven handle grasp + hinge-arc open (no hinge commands).
+    # ST4 is a tool-assisted lever open (no hinge commands): reconfigure, bring
+    # the probe tip to the cover's free edge, attach a temporary fixed joint on
+    # real proximity, rotate the arm about the hinge so the cover follows past
+    # vertical, release (gravity then holds it open).
     D_ST4_HOME = 250      # drive the arm back to its home joint config (clears ST1-3 drift)
-    D_ST4_APPROACH = 240  # release probe, reconfigure arm at the canonical pose
-    D_ST4_ALIGN = 200     # canonical pre-position -> hover above the nut
-    D_ST4_CONTACT = 300   # slow descent from hover onto the nut until contact
-    D_ST4_GRASP = 200     # close fingers around the nut, confirm contact
-    D_ST4_OPEN = 380      # follow the hinge arc (only advances once contact held)
-    D_ST4_RELEASE = 90    # open the fingers after the target angle is reached
-    D_ST4_RETREAT = 150   # lift clear of the cover
+    D_ST4_APPROACH = 260  # reconfigure at canonical pose, then hover above the edge
+    D_ST4_INSERT = 200    # lower the probe tip onto the cover free edge
+    D_ST4_ENGAGE = 120    # confirm proximity and create the temporary attachment
+    D_ST4_LIFT = 520      # rotate the arm ~100 deg about the hinge; the cover follows
+    D_ST4_RELEASE = 120   # remove the attachment; gravity starts carrying it open
+    D_ST4_RETREAT = 300   # lift the probe away while gravity settles the cover open
 
     t0 = 0
     t1 = t0 + D_ST1_APPROACH
@@ -1741,12 +1696,11 @@ def main():
     t12 = t11 + D_ST3_LIFT
     t13 = t12 + D_ST4_HOME
     t14 = t13 + D_ST4_APPROACH
-    t15 = t14 + D_ST4_ALIGN
-    t16 = t15 + D_ST4_CONTACT
-    t17 = t16 + D_ST4_GRASP
-    t18 = t17 + D_ST4_OPEN
-    t19 = t18 + D_ST4_RELEASE
-    t20 = t19 + D_ST4_RETREAT
+    t15 = t14 + D_ST4_INSERT
+    t16 = t15 + D_ST4_ENGAGE
+    t17 = t16 + D_ST4_LIFT
+    t18 = t17 + D_ST4_RELEASE
+    t19 = t18 + D_ST4_RETREAT
 
     log("--------------------------------------------------------")
     log("ST1  Press Button : START  (held pin, gripper closed)")
@@ -1760,11 +1714,15 @@ def main():
     last_phase_shot = None
     step = 0
 
-    # ST4 contact-driven state.
+    # ST4 tool-assisted state.
     door_initial_angle = door.door_angle_deg() if door is not None else 0.0
-    st4_open_theta = 0.0          # commanded HAND arc angle (deg); door follows
-    st4_contact_logged = False
-    st4_precontact_violation = False
+    st4_engaged = False           # temporary fixed-joint attachment created?
+    st4_engage_logged = False
+    st4_hand_pose0 = None         # panda_hand world position captured at attachment
+    st4_min_engage_dist = float("inf")
+    st4_preengage_violation = False
+    st4_lift_theta = 0.0          # current commanded hand rotation about the hinge (deg)
+    st4_lift_orient = None        # orientation for the current lift step
     st4_result = None             # "SUCCESS" / "FAILED" / "SKIPPED"
 
     try:
@@ -1831,59 +1789,64 @@ def main():
                 # control section); target_tcp is unused this phase.
                 target_tcp = last_target_tcp
             elif step < t14:
-                phase = "ST4_APPROACH_HANDLE"
-                # Arm is at HOME config now; move IK to the canonical pre-position
-                # (a clean config from which the descent onto the nut converges).
-                target_tcp = HANDLE_CANON_TCP if door is not None else last_target_tcp
+                phase = "ST4_APPROACH"
+                # Reconfigure at the canonical pose, then hover above the feature.
+                u = (step - t13) / max(1, D_ST4_APPROACH)
+                if engage_hover_tcp is not None:
+                    if u < 0.5:
+                        target_tcp = ST4_CANON_TCP
+                    else:
+                        target_tcp = lerp(ST4_CANON_TCP, engage_hover_tcp, (u - 0.5) / 0.5)
+                else:
+                    target_tcp = last_target_tcp
             elif step < t15:
-                phase = "ST4_ALIGN_HANDLE"
-                # Canonical pre-position -> hover directly above the nut.
-                u = (step - t14) / max(1, D_ST4_ALIGN)
-                if handle_hover_tcp is not None:
-                    target_tcp = lerp(HANDLE_CANON_TCP, handle_hover_tcp, u)
+                phase = "ST4_INSERT"
+                # Lower the probe tip onto the cover's free edge.
+                u = (step - t14) / max(1, D_ST4_INSERT)
+                if engage_tcp is not None:
+                    target_tcp = lerp(engage_hover_tcp, engage_tcp, u)
                 else:
                     target_tcp = last_target_tcp
             elif step < t16:
-                phase = "ST4_CONTACT"
-                # Two-segment descent: quick down to just above the nut, then a
-                # slow final approach so the dIK converges fully onto it.
-                u = (step - t15) / max(1, D_ST4_CONTACT)
-                if handle_grasp_tcp is not None:
-                    just_above = handle_grasp_tcp + np.array([0.0, 0.0, 0.03])
-                    if u < 0.5:
-                        target_tcp = lerp(handle_hover_tcp, just_above, u / 0.5)
-                    else:
-                        target_tcp = lerp(just_above, handle_grasp_tcp, (u - 0.5) / 0.5)
-                else:
-                    target_tcp = last_target_tcp
+                phase = "ST4_ENGAGE"
+                # Hold the tip on the feature; the control section attaches on
+                # real proximity.
+                target_tcp = engage_tcp if engage_tcp is not None else last_target_tcp
             elif step < t17:
-                phase = "ST4_GRASP"
-                target_tcp = handle_grasp_tcp if handle_grasp_tcp is not None else last_target_tcp
+                phase = "ST4_LIFT"
+                # Only lift if attached: rotate the arm rigidly about the hinge so
+                # the attached cover follows.  The hinge is never commanded.
+                if door is not None and st4_engaged and st4_hand_pose0 is not None:
+                    u = float(np.clip((step - t16) / max(1, D_ST4_LIFT), 0.0, 1.0))
+                    st4_lift_theta = u * DOOR_OPEN_DEG
+                    th = math.radians(st4_lift_theta)
+                    hand_pos = rotate_about_axis(
+                        st4_hand_pose0, door.hinge_world, door.axis_unit, th)
+                    st4_lift_orient = quat_mul(quat_about_axis(door.axis_unit, th), down_q)
+                    target_tcp = hand_pos - np.array([0.0, 0.0, TCP_BELOW_HAND])
+                else:
+                    target_tcp = last_target_tcp   # not attached -> hold (FAILED)
             elif step < t18:
-                phase = "ST4_OPEN"
-                # The HAND arc angle only advances while real contact is held.
-                # The cover rotates as a PHYSICAL consequence of the grasp -- the
-                # hinge is never commanded.
-                if door is not None and door.contact_acquired:
-                    u = (step - t17) / max(1, D_ST4_OPEN)
-                    st4_open_theta = float(np.clip(u, 0.0, 1.0)) * DOOR_OPEN_DEG
-                if door is not None:
-                    target_tcp = door.grasp_tcp(st4_open_theta)
+                phase = "ST4_RELEASE"
+                # Remove the attachment (handled in control section); hold the pose.
+                if door is not None and st4_hand_pose0 is not None:
+                    th = math.radians(st4_lift_theta)
+                    hand_pos = rotate_about_axis(
+                        st4_hand_pose0, door.hinge_world, door.axis_unit, th)
+                    st4_lift_orient = quat_mul(quat_about_axis(door.axis_unit, th), down_q)
+                    target_tcp = hand_pos - np.array([0.0, 0.0, TCP_BELOW_HAND])
                 else:
                     target_tcp = last_target_tcp
             elif step < t19:
-                phase = "ST4_RELEASE"
-                # Hold the achieved arc pose while the fingers open.
-                if door is not None:
-                    target_tcp = door.grasp_tcp(st4_open_theta)
-                else:
-                    target_tcp = last_target_tcp
-            elif step < t20:
                 phase = "ST4_RETREAT"
-                u = (step - t19) / max(1, D_ST4_RETREAT)
-                if door is not None:
-                    a = door.grasp_tcp(st4_open_theta)
-                    target_tcp = lerp(a, a + np.array([0.0, 0.0, 0.14]), u)
+                # Lift the probe clear while gravity settles the (now open) cover.
+                u = (step - t18) / max(1, D_ST4_RETREAT)
+                if door is not None and st4_hand_pose0 is not None:
+                    th = math.radians(st4_lift_theta)
+                    a = rotate_about_axis(st4_hand_pose0, door.hinge_world, door.axis_unit, th)
+                    target_tcp = lerp(a, a + np.array([0.0, 0.0, 0.16]),
+                                      u) - np.array([0.0, 0.0, TCP_BELOW_HAND])
+                    st4_lift_orient = quat_mul(quat_about_axis(door.axis_unit, th), down_q)
                 else:
                     target_tcp = last_target_tcp
             else:
@@ -1944,55 +1907,58 @@ def main():
                     log("ST3  RESULT: probe released from holder")
                     log("ST3  -> LIFT : lifting the released probe clear of the board")
                 elif phase == "ST4_HOME":
-                    log("ST4  Open Door : START (grasp the handle nut and pull the cover open)")
-                    # Stow the probe (retrieved in ST3) so the gripper is free to
-                    # grasp the handle nut.  Mirrors the ST3 pin-drop.
-                    if probe_tool is not None and not probe_released:
-                        probe_released = True
-                        if probe_prim and probe_prim.IsValid():
-                            UsdGeom.Imageable(probe_prim).MakeInvisible()
-                        log("ST4  -> HOME : stowed the probe; returning the arm to its home "
-                            "configuration to clear ST1-ST3 null-space drift")
-                    else:
-                        log("ST4  -> HOME : returning the arm to its home configuration")
+                    log("ST4  Open Door : START (tool-assisted lever with the retrieved probe)")
+                    # The ST3-retrieved probe stays held and visible -- it is the
+                    # lever.  (The ST1/ST2 pressing pin remains dropped from ST3.)
+                    log("ST4  -> HOME : returning the arm to its home configuration "
+                        "(clears ST1-ST3 null-space drift); probe stays held")
+                    # Switch to a close ST4 view that shows the probe, the
+                    # engagement point and the cover rotation without hiding the
+                    # contact point.
+                    st4_cam_api = apply_camera_view(ST4_CAMERA_EYE, ST4_CAMERA_TARGET)
+                    log(f"[ST4] camera -> door close-up (api={st4_cam_api}, "
+                        f"eye={ST4_CAMERA_EYE.tolist()}, target={ST4_CAMERA_TARGET.tolist()})")
                     if door is not None:
-                        log(f"[ST4] door angle before contact: {door.door_angle_deg():.2f} deg")
-                elif phase == "ST4_APPROACH_HANDLE":
-                    log("ST4  -> APPROACH : moving above the handle nut "
-                        f"at {np.round(door.handle_center, 4) if door is not None else None}")
-                elif phase == "ST4_ALIGN_HANDLE":
-                    log("ST4  -> ALIGN : lowering the open gripper to straddle the nut")
-                elif phase == "ST4_CONTACT":
-                    if door is not None:
-                        door.arm()  # only now start counting robot<->door contact
-                    log("ST4  -> CONTACT : slow descent onto the nut until contact is reported")
-                elif phase == "ST4_GRASP":
-                    log(f"ST4  -> GRASP : closing fingers to "
-                        f"{(door.grasp_half_opening*1000 if door is not None else 0):.1f}mm around the nut")
-                elif phase == "ST4_OPEN":
-                    if door is not None and door.contact_acquired:
-                        log("[ST4] opening under robot contact")
-                        log(f"ST4  -> OPEN : dragging the grasped nut along the hinge arc to "
-                            f"{DOOR_OPEN_DEG:.0f} deg (door follows physically)")
+                        log(f"[ST4] door angle before engagement: {door.door_angle_deg():.2f} deg")
+                elif phase == "ST4_APPROACH":
+                    log("[ST4] approaching cover with probe")
+                    log("ST4  -> APPROACH : reconfigure, then hover the probe tip above the "
+                        f"cover free edge at {np.round(engage_tip, 4) if engage_tip is not None else None}")
+                elif phase == "ST4_INSERT":
+                    log("ST4  -> INSERT : sliding the probe tip under the cover free edge")
+                elif phase == "ST4_ENGAGE":
+                    log("ST4  -> ENGAGE : holding the probe tip on the edge; attach on proximity")
+                elif phase == "ST4_LIFT":
+                    if st4_engaged:
+                        log("[ST4] lifting cover with probe along hinge arc")
+                        log(f"ST4  -> LIFT : rotating the arm about the hinge to {DOOR_OPEN_DEG:.0f} "
+                            "deg (past vertical); the attached cover follows physically")
                     else:
-                        log("[ST4] WARNING: entering OPEN without confirmed handle contact; "
-                            "hand will HOLD (door will not be commanded open)")
+                        log("[ST4] probe never reached the engagement threshold; ST4 will FAIL")
+                        log("ST4  -> LIFT : no attachment -> holding (door will NOT be opened)")
                 elif phase == "ST4_RELEASE":
                     if door is not None:
                         final_angle = door.door_angle_deg()
-                        got_contact = door.contact_acquired and not st4_precontact_violation
-                        st4_result = ("SUCCESS" if (got_contact and final_angle >= DOOR_OPEN_SUCCESS_DEG)
-                                      else "FAILED")
+                        ok = (st4_engaged and not st4_preengage_violation
+                              and final_angle >= DOOR_OPEN_SUCCESS_DEG)
+                        st4_result = "SUCCESS" if ok else "FAILED"
+                        if final_angle >= DOOR_OPEN_SUCCESS_DEG:
+                            log(f"[ST4] target door angle reached ({final_angle:.1f} deg > 90; "
+                                "gravity will hold the cover open)")
+                        # Remove the temporary attachment; keep the door hinge.
+                        if st4_engaged:
+                            door.remove_attachment()
+                            log("[ST4] temporary probe-door attachment removed")
                         log(f"ST4  RESULT: {st4_result} "
                             f"(door angle {final_angle:.1f} deg / need {DOOR_OPEN_SUCCESS_DEG:.0f}; "
-                            f"contact_acquired={door.contact_acquired}, "
-                            f"precontact_ok={not st4_precontact_violation})")
+                            f"engaged={st4_engaged}, preengage_ok={not st4_preengage_violation}, "
+                            f"min_engage_dist={st4_min_engage_dist*1000:.1f}mm)")
                     else:
                         st4_result = "SKIPPED"
                         log("ST4  RESULT: SKIPPED (no Door prim)")
-                    log("ST4  -> RELEASE : opening the fingers after the opening move")
+                    log("ST4  -> RELEASE : detaching from the cover")
                 elif phase == "ST4_RETREAT":
-                    log("ST4  -> RETREAT : lifting clear of the cover")
+                    log("ST4  -> RETREAT : lifting the probe clear of the open cover")
                 elif phase == "DONE":
                     if door is not None:
                         log(f"ST1-ST4 DONE. ST4 result={st4_result}, "
@@ -2004,6 +1970,9 @@ def main():
 
             if phase == "ST4_HOME":
                 franka.drive_to_home()   # joint-space return; do not command IK
+            elif phase in ("ST4_LIFT", "ST4_RELEASE", "ST4_RETREAT") and st4_lift_orient is not None:
+                # Rigid hand rotation about the hinge (tilts as the cover opens).
+                franka.command_tcp(target_tcp, st4_lift_orient)
             else:
                 franka.command_tcp(target_tcp, orientation_for_phase(phase))
             last_target_tcp = target_tcp
@@ -2026,56 +1995,57 @@ def main():
 
             world.step(render=not CONFIG["headless"])
 
-            # Fold this step's contact reports into the ST4 contact monitor.
-            if door is not None:
-                door.step_contact()
-
             if measure_button and phase == "ST1_PRESS":
                 sink = button_rest_z - float(btn_view.get_world_poses()[0][0][2])
                 max_button_sink = max(max_button_sink, sink)
                 if (step - t1) % 100 == 0:
                     diag_button("ST1-press")
 
-            # ---- ST4 contact / safety monitoring ----
+            # ---- ST4 engagement / safety monitoring ----
             if door is not None and phase.startswith("ST4"):
                 angle_now = door.door_angle_deg()
-                pre_contact = phase in ("ST4_HOME", "ST4_APPROACH_HANDLE",
-                                        "ST4_ALIGN_HANDLE", "ST4_CONTACT", "ST4_GRASP")
-                # Safety: the cover must not move before real contact is held.
-                if pre_contact and not door.contact_acquired:
-                    if (abs(angle_now - door_initial_angle) > DOOR_ANGLE_PRECONTACT_TOL_DEG
-                            and not st4_precontact_violation):
-                        st4_precontact_violation = True
+                # panda_hand world position and probe tip (the held probe points
+                # straight down; its tip sits ~PIN_LEN below panda_hand).
+                try:
+                    hand_pos_now = np.asarray(hand_view.get_world_poses()[0][0], float) \
+                        if hand_view else None
+                except Exception:
+                    hand_pos_now = None
+                probe_tip_now = (hand_pos_now - np.array([0.0, 0.0, PIN_LEN])
+                                 if hand_pos_now is not None else None)
+
+                # Proximity engagement: attach only when the probe tip is close.
+                if phase in ("ST4_INSERT", "ST4_ENGAGE") and not st4_engaged \
+                        and probe_tip_now is not None:
+                    dist = float(np.linalg.norm(probe_tip_now - engage_tip))
+                    st4_min_engage_dist = min(st4_min_engage_dist, dist)
+                    if (step - t14) % 60 == 0 or dist <= ENGAGE_DISTANCE:
+                        log(f"[ST4] probe engagement distance: {dist*1000:.1f} mm")
+                    if dist <= ENGAGE_DISTANCE:
+                        if door.create_attachment():
+                            st4_engaged = True
+                            st4_hand_pose0 = hand_pos_now.copy()
+                            log("[ST4] probe engaged with cover")
+                            log("[ST4] temporary probe-door attachment created")
+                            log(f"[ST4] attach at door angle {angle_now:.2f} deg, "
+                                f"probe_tip={np.round(probe_tip_now,4).tolist()}")
+
+                # Safety: the cover must stay closed until the attachment exists.
+                if not st4_engaged and not st4_preengage_violation:
+                    if abs(angle_now - door_initial_angle) > DOOR_ANGLE_PREENGAGE_TOL_DEG:
+                        st4_preengage_violation = True
                         log(f"[ST4] SAFETY VIOLATION: door moved to {angle_now:.2f} deg "
-                            f"before contact (tol {DOOR_ANGLE_PRECONTACT_TOL_DEG:.1f}). "
+                            f"before engagement (tol {DOOR_ANGLE_PREENGAGE_TOL_DEG:.1f}). "
                             "This indicates autonomous motion -- ST4 will not be a success.")
-                # Log the first confirmed contact.
-                if door.contact_acquired and not st4_contact_logged:
-                    st4_contact_logged = True
-                    log("[ST4] handle contact acquired")
-                    log(f"[ST4] contact force: {door.last_contact_force:.4f}")
-                    log(f"[ST4] door angle at contact: {angle_now:.2f} deg "
-                        f"(streak={door.contact_streak})")
-                if phase == "ST4_GRASP" and (step - t16) == 1:
-                    try:
-                        hp = hand_view.get_world_poses()[0][0] if hand_view else None
-                        log(f"[ST4] at grasp: hand={np.round(np.asarray(hp,float),4).tolist() if hp is not None else None} "
-                            f"nut_grasp_tcp={np.round(door.grasp_tcp(0.0),4).tolist()}")
-                    except Exception:
-                        pass
-                if phase == "ST4_OPEN" and (step - t17) % 80 == 0:
-                    try:
-                        hp = hand_view.get_world_poses()[0][0] if hand_view else None
-                        hstr = np.round(np.asarray(hp, float), 4).tolist() if hp is not None else None
-                    except Exception:
-                        hstr = None
-                    log(f"[ST4] opening: hand_arc={st4_open_theta:.1f} deg, "
-                        f"door_angle={angle_now:.1f} deg, "
-                        f"contact_force={door.last_contact_force:.4f}, hand={hstr}")
+
+                if phase == "ST4_LIFT" and st4_engaged and (step - t16) % 60 == 0:
+                    log(f"[ST4] lifting: hand_rot={st4_lift_theta:.1f} deg, "
+                        f"door_angle={angle_now:.1f} deg")
 
             # Optional validation screenshots at key ST4 moments.
             if phase != last_phase_shot and phase in (
-                    "ST4_GRASP", "ST4_OPEN", "ST4_RELEASE", "ST4_RETREAT", "DONE"):
+                    "ST4_INSERT", "ST4_ENGAGE", "ST4_LIFT", "ST4_RELEASE",
+                    "ST4_RETREAT", "DONE"):
                 capture_viewport(f"st4_{phase.lower()}")
                 last_phase_shot = phase
 

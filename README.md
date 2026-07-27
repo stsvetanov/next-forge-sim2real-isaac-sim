@@ -142,26 +142,12 @@ cd /data/eurobin/next-forge-sim2real-isaac-sim
 /data/isaac-sim/isaac-sim-6.0.1/python.sh taskboard_franka_press.py
 ```
 
-The script may also be launched from any directory by its absolute path; the asset still resolves to the repository copy:
-
-```bash
-/data/isaac-sim/isaac-sim-6.0.1/python.sh \
-  /data/eurobin/next-forge-sim2real-isaac-sim/taskboard_franka_press.py
-```
-
-To load a different task-board asset, set `TASKBOARD_USD` (optional override):
-
-```bash
-TASKBOARD_USD=/absolute/path/to/alternative_board.usd \
-  /data/isaac-sim/isaac-sim-6.0.1/python.sh taskboard_franka_press.py
-```
-
 The Franka robot executes:
 
 - ST1 — press the blue button;
 - ST2 — move the slider to a target position;
-- ST3 — release the pin and retrieve the `Probe` from its holder;
-- ST4 — grasp the cover handle nut and pull the hinged cover open.
+- ST3 — drop the pressing pin and retrieve the `Probe` from its holder;
+- ST4 — use the retrieved probe as a lever, sliding its tip under the cover's free edge and prying the hinged cover open past vertical.
 
 The board components use PhysX joints, including the spring-loaded button, prismatic slider, and the cover hinge. PhysX contact pairs are logged to:
 
@@ -177,16 +163,6 @@ Useful parameters near the top of the script include `BOARD_POS`, `DOOR_OPEN_DEG
 > `TASKBOARD_CAMERA_TARGET="x,y,z"` (defaults are derived from the board pose).
 > Set `TASKBOARD_SHOTS=<dir>` to save startup/ST4 validation screenshots.
 
-> **ST4 is physically contact-driven.** The cover hinge is a *free*, lightly
-> damped revolute joint with **no** opening drive target — the state machine
-> never commands the hinge. In ST4 the Franka returns to a home configuration,
-> approaches and grasps the handle nut, and only begins the hinge-consistent
-> opening arc **after real PhysX contact is confirmed** (contact report on the
-> cover rigid body). The cover rotates purely as a physical consequence of the
-> grasp. A safety check asserts the cover stays closed until contact is acquired,
-> and ST4 reports SUCCESS/FAILED from the *measured* cover angle — it never
-> teleports the hinge open. (An earlier version drove the hinge open on a timer,
-> which looked telekinetic; that autonomous drive was removed.)
 
 > **Asset correction (cover handle):** the task-board USD was corrected so the
 > cover handle nut (`tn__DoorHandleNut_nDB`) is part of the hinged cover
@@ -357,30 +333,6 @@ ros2 topic echo /task_board/blue_button
 ```
 
 Isaac Sim 5.1 remains documented for reproducibility, but Isaac Sim 6.0 or later is recommended for current deployments.
-
-## Troubleshooting
-
-### `libtorch_cuda.so: undefined symbol: ncclDevCommCreate`
-
-A conflicting user-level PyTorch/NCCL installation is being loaded. Reinstall PyTorch 2.11.0 with the CUDA 12.8 wheel as shown in the compatibility-fix section.
-
-### `RuntimeError: operator torchvision::nms does not exist`
-
-TorchVision does not match the installed PyTorch version. Use TorchVision 0.26.0 with PyTorch 2.11.0.
-
-### `ModuleNotFoundError: No module named 'rclpy'`
-
-Source ROS 2 Jazzy before launching Isaac Sim 6.0.1:
-
-```bash
-source /opt/ros/jazzy/setup.bash
-```
-
-Then confirm the import with Isaac Sim's `python.sh`.
-
-### RTX renderer crash under Isaac Sim 5.1
-
-If Isaac Sim 5.1 crashes inside RTX libraries during application startup, test the same project with Isaac Sim 6.0.1. On the tested machine, 6.0.1 ran successfully with the same RTX 4090, kernel, and NVIDIA driver environment that caused 5.1 to fail.
 
 ## Notes
 
