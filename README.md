@@ -171,6 +171,13 @@ taskboard_contacts_press_then_slider_<timestamp>.csv
 
 Useful parameters near the top of the script include `BOARD_POS`, `DOOR_OPEN_DEG`, and the `D_ST*` phase durations.
 
+> **Asset correction (cover handle):** the task-board USD was corrected so the
+> cover handle nut (`tn__DoorHandleNut_nDB`) is part of the hinged cover
+> (`Door`) rigid body and follows the cover during ST4. Previously the handle
+> was authored as a sibling of the cover, so it stayed fixed in world space
+> while the cover opened. This is a model-authoring fix in
+> `Task_Board_physics.usd`, not a change to the robot motion code.
+
 ### Isaac Sim 6 API migration (Franka manipulation)
 
 `taskboard_franka_press.py` is **validated with Isaac Sim 6.0.1**. The full ST1–ST4
