@@ -43,10 +43,52 @@ from isaacsim.core.api import World  # noqa: E402
 from isaacsim.core.prims import RigidPrim  # noqa: E402
 from isaacsim.core.utils.rotations import euler_angles_to_quat  # noqa: E402
 from isaacsim.core.utils.stage import add_reference_to_stage  # noqa: E402
-from isaacsim.robot.manipulators.examples.franka import Franka  # noqa: E402
-from isaacsim.robot.manipulators.examples.franka.controllers.rmpflow_controller import (  # noqa: E402
-    RMPFlowController,
-)
+# ---------------------------------------------------------------------------
+# Franka backend detection (Isaac Sim 5.1 legacy vs Isaac Sim 6.x experimental)
+# ---------------------------------------------------------------------------
+# Isaac Sim 6 reorganized the Franka manipulation example.  The legacy
+#   isaacsim.robot.manipulators.examples.franka.Franka  (+ RMPFlowController)
+# was removed and replaced by the *experimental* manipulators examples
+# extension:
+#   isaacsim.robot.experimental.manipulators.examples.franka.franka.Franka
+# which exposes a differential-inverse-kinematics Cartesian interface
+# (set_end_effector_pose / set_gripper_position) instead of RMPflow.
+#
+# This reorganization is purely an Isaac Sim API change -- it is unrelated to
+# MoveIt or any external motion planner.  The two backends use different
+# constructors and control interfaces, so we detect the available API through
+# guarded imports rather than hard-coding a version, and adapt behind
+# FrankaControlAdapter below.
+FRANKA_BACKEND = None
+Franka = None
+RMPFlowController = None
+LEGACY_IMPORT_ERROR = None
+EXPERIMENTAL_EXT = "isaacsim.robot.experimental.manipulators.examples"
+
+try:
+    # Isaac Sim 5.1 legacy API.
+    from isaacsim.robot.manipulators.examples.franka import Franka  # noqa: E402
+    from isaacsim.robot.manipulators.examples.franka.controllers.rmpflow_controller import (  # noqa: E402
+        RMPFlowController,
+    )
+
+    FRANKA_BACKEND = "legacy"
+except ImportError as legacy_exc:  # noqa: E402
+    LEGACY_IMPORT_ERROR = legacy_exc
+    # Isaac Sim 6.x experimental API.  The extension must be enabled at runtime
+    # (after SimulationApp exists) before the experimental Franka can be
+    # imported.  Any failure here is deliberately NOT swallowed: if neither
+    # backend is available the script must fail loudly.
+    import omni.kit.app  # noqa: E402
+
+    _ext_manager = omni.kit.app.get_app().get_extension_manager()
+    _ext_manager.set_extension_enabled_immediate(EXPERIMENTAL_EXT, True)
+    from isaacsim.robot.experimental.manipulators.examples.franka.franka import (  # noqa: E402
+        Franka,
+    )
+
+    FRANKA_BACKEND = "experimental"
+
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade  # noqa: E402
 
 # Contact reporting imports vary slightly between Isaac Sim versions.
@@ -850,13 +892,121 @@ def install_contact_logger(state):
     return sub, contact_file
 
 
+class FrankaControlAdapter:
+    """Unify the Isaac Sim 5.1 (RMPflow) and 6.x (experimental dIK) Franka APIs.
+
+    The rest of the script speaks a single Cartesian language:
+
+      * ``command_tcp(target_tcp, orientation_quat)`` -- drive the tool-centre
+        point (TCP) to a world pose;
+      * ``set_gripper_half_opening(half)`` -- set each finger joint target, in
+        metres.
+
+    ``target_tcp`` is expressed in the legacy RMPflow end-effector frame
+    (``right_gripper``), which sits ``TCP_BELOW_HAND`` below ``panda_hand``.
+    The experimental backend drives the ``panda_hand`` link directly, so it
+    converts the TCP target into a ``panda_hand`` target by lifting it along the
+    tool approach axis.  Every motion phase in this demo points the tool
+    straight down (orientation ``euler[0, pi, yaw]``), so that axis is world
+    +Z and the conversion is a constant +Z offset -- keeping the pin geometry
+    identical to the legacy behaviour.
+    """
+
+    _MOTION_METHOD = {
+        "legacy": "RMPFlowController.forward + Franka.apply_action",
+        "experimental": "Franka.set_end_effector_pose (differential IK)",
+    }
+
+    def __init__(self, backend, prim_path):
+        self.backend = backend
+        self.prim_path = prim_path
+        self.hand_path = prim_path + "/panda_hand"
+        self.robot = None
+        self.controller = None
+        self.initialized = False
+
+    @property
+    def franka_class_name(self):
+        return f"{Franka.__module__}.{Franka.__name__}"
+
+    @property
+    def motion_method(self):
+        return self._MOTION_METHOD[self.backend]
+
+    def create(self, world):
+        """Instantiate the robot at ``prim_path`` BEFORE ``world.reset()``."""
+        if self.backend == "legacy":
+            # Legacy Franka is an isaacsim.core.api robot and must be registered
+            # with the World scene so the World manages its articulation.
+            self.robot = world.scene.add(
+                Franka(
+                    prim_path=self.prim_path,
+                    name="franka",
+                    position=np.array([0.0, 0.0, 0.0]),
+                )
+            )
+        else:
+            # Experimental Franka loads its own USD asset and is an
+            # isaacsim.core.experimental Articulation.  It must NOT be passed
+            # through world.scene.add(...): it registers itself with the
+            # SimulationManager and becomes valid on world.reset().
+            self.robot = Franka(robot_path=self.prim_path, create_robot=True)
+        return self.robot
+
+    def initialize(self):
+        """Finish control setup AFTER ``world.reset()`` (physics view is live)."""
+        if self.backend == "legacy":
+            self.controller = RMPFlowController(
+                name="rmpflow", robot_articulation=self.robot
+            )
+            self.controller.reset()
+        else:
+            if not self.robot.is_physics_tensor_entity_valid():
+                raise RuntimeError(
+                    "Experimental Franka physics view is not valid after "
+                    "world.reset(); cannot initialize Cartesian control. "
+                    "Check that the articulation loaded at "
+                    f"{self.prim_path!r} and that physics is playing."
+                )
+            # Start from the known default pose (open gripper) for parity with
+            # the legacy controller.reset().
+            self.robot.reset_to_default_pose()
+        self.initialized = True
+
+    def command_tcp(self, target_tcp, orientation_quat):
+        """Send one Cartesian control command for ``target_tcp``."""
+        if self.backend == "legacy":
+            self.robot.apply_action(
+                self.controller.forward(
+                    target_end_effector_position=target_tcp,
+                    target_end_effector_orientation=orientation_quat,
+                )
+            )
+        else:
+            # Convert the RMPflow TCP target into a panda_hand target (the tool
+            # points down in every phase, so lift by TCP_BELOW_HAND along +Z).
+            hand_target = np.asarray(target_tcp, dtype=float) + np.array(
+                [0.0, 0.0, TCP_BELOW_HAND]
+            )
+            self.robot.set_end_effector_pose(
+                position=hand_target,
+                orientation=np.asarray(orientation_quat, dtype=float),
+            )
+
+    def set_gripper_half_opening(self, half_opening):
+        """Set each finger joint target to ``half_opening`` metres."""
+        positions = np.array([half_opening, half_opening], dtype=np.float32)
+        try:
+            if self.backend == "legacy":
+                self.robot.gripper.set_joint_positions(positions)
+            else:
+                self.robot.set_gripper_position(positions)
+        except Exception as exc:
+            log(f"could not set gripper opening to {half_opening:.4f} m: {exc}")
+
+
 def set_gripper_half_opening(franka, half_opening):
-    try:
-        franka.gripper.set_joint_positions(
-            np.array([half_opening, half_opening], dtype=np.float32)
-        )
-    except Exception as exc:
-        log(f"could not set gripper opening to {half_opening:.4f} m: {exc}")
+    franka.set_gripper_half_opening(half_opening)
 
 
 def command_gripper_to_hold_pin(franka):
@@ -983,13 +1133,19 @@ def main():
     else:
         log("ST4 door: 'Door' prim not found; ST4 will hold instead")
 
-    franka = world.scene.add(
-        Franka(
-            prim_path="/World/Franka",
-            name="franka",
-            position=np.array([0.0, 0.0, 0.0]),
-        )
-    )
+    franka = FrankaControlAdapter(FRANKA_BACKEND, "/World/Franka")
+    franka.create(world)
+    log("=" * 56)
+    log("Franka control backend diagnostics:")
+    log(f"   Isaac Sim API backend : {franka.backend}")
+    log(f"   Franka class          : {franka.franka_class_name}")
+    log(f"   Motion-control method : {franka.motion_method}")
+    log(f"   Robot prim path       : {franka.prim_path}")
+    if FRANKA_BACKEND == "experimental" and LEGACY_IMPORT_ERROR is not None:
+        log(f"   (legacy API absent    : {LEGACY_IMPORT_ERROR})")
+        log(f"   (experimental ext     : {EXPERIMENTAL_EXT})")
+    log("=" * 56)
+
     pin_paths = attach_held_pin(stage, "/World/Franka/panda_hand")
     log("attached a thin red pin/stylus to panda_hand; the gripper will close around it")
 
@@ -1019,8 +1175,9 @@ def main():
     log(f"contact reports enabled on {cr_count} prims; CSV: {CONTACT_CSV}")
 
     world.reset()
-    controller = RMPFlowController(name="rmpflow", robot_articulation=franka)
-    controller.reset()
+    franka.initialize()
+    log(f"   Robot initialization  : COMPLETED ({franka.backend} backend, "
+        f"method={franka.motion_method})")
     command_gripper_to_hold_pin(franka)
 
     # Let the gripper pose settle visually.
@@ -1344,12 +1501,7 @@ def main():
                     log("ST1-ST4 DONE. Holding final pose. Inspect collision CSV, then Ctrl-C to exit.")
                 last_phase = phase
 
-            franka.apply_action(
-                controller.forward(
-                    target_end_effector_position=target_tcp,
-                    target_end_effector_orientation=orientation_for_phase(phase),
-                )
-            )
+            franka.command_tcp(target_tcp, orientation_for_phase(phase))
             last_target_tcp = target_tcp
 
             # Phase-dependent gripper command: closed on the pin for ST1/ST2,
@@ -1388,4 +1540,24 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # Guarantee SimulationApp.close() even if setup fails before main()'s own
+    # try/finally (e.g. robot creation or world.reset()).  main() closes the app
+    # on its normal path; this outer guard only fires if it raised beforehand.
+    # The traceback is printed BEFORE close() because Isaac Sim's fast-shutdown
+    # can terminate the process inside close() before Python re-raises.
+    import traceback as _traceback
+
+    try:
+        main()
+    except KeyboardInterrupt:
+        # Ctrl-C is the documented way to leave the "holding final pose" state.
+        print("[task] interrupted by user (Ctrl-C); shutting down cleanly",
+              flush=True)
+    except Exception:
+        print("[task] FATAL: unhandled exception during application lifecycle:",
+              flush=True)
+        _traceback.print_exc()
+        raise
+    finally:
+        if simulation_app.is_running():
+            simulation_app.close()

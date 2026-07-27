@@ -155,6 +155,46 @@ taskboard_contacts_press_then_slider_<timestamp>.csv
 
 Useful parameters near the top of the script include `BOARD_POS`, `DOOR_OPEN_DEG`, and the `D_ST*` phase durations.
 
+### Isaac Sim 6 API migration (Franka manipulation)
+
+`taskboard_franka_press.py` is **validated with Isaac Sim 6.0.1**. The full ST1–ST4
+sequence (button press, slider drag, probe retrieval, and door open) runs to
+completion and PhysX contact pairs are logged as before.
+
+Isaac Sim 6 reorganized the Franka manipulation example. The Isaac Sim 5.1 API
+
+```python
+from isaacsim.robot.manipulators.examples.franka import Franka
+from isaacsim.robot.manipulators.examples.franka.controllers.rmpflow_controller import RMPFlowController
+```
+
+was removed. Its replacement lives in the **experimental manipulators examples
+extension**, which must be enabled at runtime before the class can be imported:
+
+```python
+from isaacsim.robot.experimental.manipulators.examples.franka.franka import Franka
+```
+
+Accordingly, the legacy failure
+
+```text
+ModuleNotFoundError: No module named 'isaacsim.robot.manipulators.examples'
+```
+
+is expected on Isaac Sim 6 and is resolved by the port. The experimental class
+replaces the RMPflow controller with a differential-inverse-kinematics Cartesian
+interface (`set_end_effector_pose`, `set_gripper_position`, `open_gripper`,
+`close_gripper`). The script now selects the correct backend automatically
+through guarded imports, so the same file runs on both Isaac Sim 5.1 (legacy
+`Franka` + `RMPFlowController`) and Isaac Sim 6.x (experimental `Franka` +
+Cartesian control). It prints a short startup diagnostic showing the detected
+backend, the selected `Franka` class, the motion-control method, and the robot
+prim path.
+
+**This migration is purely an Isaac Sim API change and is unrelated to MoveIt.**
+The demo remains a self-contained Isaac Sim standalone application; it does not
+use MoveIt, ROS motion planning, or any external robot-control dependency.
+
 ## 2. Keyboard digital twin
 
 Launch the task-board digital twin:
