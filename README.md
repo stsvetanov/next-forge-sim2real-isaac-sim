@@ -8,6 +8,12 @@ The repository demonstrates three complementary modes:
 2. a keyboard-driven digital twin that reproduces physical sensor events in simulation; and
 3. a ROS 2-enabled digital twin that publishes and receives task-board states over DDS.
 
+All demos run either **graphically** (Isaac Sim window, keyboard control) or
+**headless** on a shared GPU server over SSH, optionally producing PNG screenshots
+and H.264 MP4 videos through offscreen RTX rendering. Headless execution is an
+additional mode; the graphical behaviour is unchanged. See
+[Headless operation](#headless-operation-shared-gpu-server-over-ssh).
+
 ## Compatibility
 
 ### Recommended
@@ -36,6 +42,10 @@ The original implementation and commands for Isaac Sim 5.1 are retained below fo
 | `taskboard_franka_press.py` | Franka manipulation demo covering the ST1–ST4 task sequence. |
 | `taskboard_twin_keyboard.py` | Keyboard- and ROS 2-driven digital twin that reflects external sensor events and writes an event log. |
 | `taskboard_ros_publisher.py` | Helper ROS 2 publisher for interactive and one-shot testing of the task-board topics. |
+| `taskboard_runtime.py` | Shared CLI (`--headless`, capture, video options), output-directory layout, console log tee, and `metadata.json` writer. No Isaac Sim imports. |
+| `taskboard_capture.py` | Offscreen RTX capture: dedicated USD camera, Replicator render product + RGB annotator, PNG writer, FFmpeg H.264 streaming recorder. |
+| `scenarios/demo.json` | Deterministic timed task-board events for the headless digital twin. |
+| `run_headless.sh` | Convenience launcher: `./run_headless.sh franka|twin [options]`. |
 
 ## Requirements
 
@@ -44,6 +54,7 @@ The original implementation and commands for Isaac Sim 5.1 are retained below fo
 - The `Task_Board_physics.usd` asset included in this repository.
 - ROS 2 Jazzy for DDS topic inspection and external control.
 - PyTorch 2.11.0 with a compatible CUDA and NCCL package set when PyTorch is required by the Isaac Sim installation.
+- **FFmpeg** (`ffmpeg` and `ffprobe` on `PATH`) for `--record-video`. Ubuntu: `sudo apt install ffmpeg` (tested with FFmpeg 6.1.1, `libx264`). Not needed for physics-only or screenshot runs.
 
 The demos are standalone Isaac Sim applications and must be launched with Isaac Sim's bundled Python rather than the system Python.
 
@@ -131,7 +142,302 @@ export TASKBOARD_USD=/absolute/path/to/alternative_board.usd
 export TASKBOARD_LOG_DIR=/path/to/logs
 ```
 
-`TASKBOARD_LOG_DIR` defaults to the current working directory.
+`TASKBOARD_LOG_DIR` defaults to the current working directory and applies to
+legacy graphical runs only; with `--headless`, `--output-dir`, or any capture
+option the CSV files go to `<output-dir>/logs/`.
+
+## Headless operation (shared GPU server over SSH)
+
+The demos run without a desktop, X11 forwarding, VNC, or any interactive
+viewport. Headless mode uses Isaac Sim's standalone `SimulationApp` with
+`headless=True`; physics is stepped without rendering, and the RTX renderer is
+used **only** when screenshots or a video are requested (offscreen, through a
+dedicated capture camera and a Replicator render product -- no desktop
+screenshot tools are involved).
+
+### Quick start
+
+```bash
+ssh student3@gpu-server
+cd /data/eurobin/next-forge-sim2real-isaac-sim
+export ROS_DOMAIN_ID=13          # unique per student, see "ROS 2 on a shared server"
+
+# Physics-only Franka demo (ST1-ST4), no rendering at all
+/data/isaac-sim/isaac-sim-6.0.1/python.sh taskboard_franka_press.py \
+    --headless --output-dir ~/sim_output/franka
+
+# Same, with screenshots (initial, st1..st4_complete, final, + every 100 steps)
+/data/isaac-sim/isaac-sim-6.0.1/python.sh taskboard_franka_press.py \
+    --headless --capture-images --capture-interval 100 \
+    --output-dir ~/sim_output/images
+
+# Same, with an H.264 MP4 of the whole run
+/data/isaac-sim/isaac-sim-6.0.1/python.sh taskboard_franka_press.py \
+    --headless --record-video --video-fps 30 \
+    --output-dir ~/sim_output/video
+
+# Headless digital twin driven by a scripted scenario
+/data/isaac-sim/isaac-sim-6.0.1/python.sh taskboard_twin_keyboard.py \
+    --headless --scenario scenarios/demo.json --output-dir ~/sim_output/twin
+```
+
+Or use the launcher, which picks a timestamped `~/sim_output/<demo>_<time>`
+directory, adds `--headless`, and reports the detailed exit code from
+`metadata.json`:
+
+```bash
+./run_headless.sh franka --capture-images --record-video
+./run_headless.sh twin --record-video            # uses scenarios/demo.json
+ISAAC_SIM_ROOT=/opt/isaac-sim ./run_headless.sh franka   # other install location
+```
+
+Run long jobs under `nohup`/`tmux` so an SSH drop does not kill them:
+
+```bash
+nohup ./run_headless.sh franka --record-video > ~/franka_run.log 2>&1 &
+tail -f ~/franka_run.log
+```
+
+> The first headless start on a new account compiles RTX shaders into
+> `~/.cache/ov` and can take a few minutes; later starts take ~15-30 s.
+
+### Command-line options (both demos)
+
+| Option | Meaning |
+|---|---|
+| `--headless` | No window / UI. Physics-only stepping unless capture is requested. |
+| `--max-steps N` | Stop after `N` simulation steps (deterministic; never wall-clock). Without it the Franka demo stops `--done-hold-steps` (120) steps after ST4 in headless mode, and the twin stops after its scenario (last event + `settle_steps`), or after 3000 steps under ROS 2 control. |
+| `--output-dir DIR` | Where `logs/`, `images/`, `videos/`, `metadata.json` go. Defaults to `~/sim_output/<demo>_<timestamp>` when `--headless` or any capture option is given. Without any of these the scripts keep their legacy behaviour (CSV next to the current directory / `TASKBOARD_LOG_DIR`). |
+| `--capture-images` | Save PNGs: `initial.png`, `final.png`, Franka `st1_complete.png` ... `st4_complete.png`. |
+| `--capture-interval STEPS` | Also save `frame_000001.png`, `frame_000002.png`, ... every `STEPS` steps. |
+| `--image-width/--image-height` | Screenshot resolution (default 1280x720). |
+| `--record-video` | Record `videos/simulation.mp4` (H.264, `yuv420p`, `+faststart`). |
+| `--video-fps F` | Video frame rate (default 30). Frames are scheduled from **simulation time** (`step x physics_dt`), so the MP4 duration equals simulated time and physics never depends on this value. |
+| `--video-width/--video-height` | Video resolution (default 1280x720; rounded down to even values). |
+| `--video-codec` | `libx264` (default, CPU) or `h264_nvenc` (GPU encoder). |
+| `--rt-subframes N` | RTX sub-frames per captured frame (default 1; raise for cleaner path-traced images). |
+| `--camera-eye X,Y,Z` / `--camera-target X,Y,Z` | Capture/viewport framing. Same semantics as `TASKBOARD_CAMERA_EYE` / `TASKBOARD_CAMERA_TARGET` (CLI wins over env). |
+| `--capture-fixed-camera` | Keep the startup framing for the whole run instead of following the viewport (e.g. the ST4 door close-up). |
+| `--renderer` | `RealTimePathTracing` (Isaac default), `RaytracedLighting` (faster), `PathTracing`. |
+
+Digital-twin only: `--scenario FILE.json`, `--no-demo`, `--controller-wait S`,
+`--settle-steps N`, `--realtime`. Franka only: `--done-hold-steps N`.
+
+`TASKBOARD_SHOTS=<dir>` (viewport screenshots at ST4 moments) keeps working in
+both modes, independently of `--capture-images`.
+
+### How capture works (Isaac Sim 6.0.1)
+
+* `taskboard_capture.py` creates `/World/CaptureCamera` (a `UsdGeom.Camera`
+  with the default viewport intrinsics) and frames it with
+  `isaacsim.core.rendering_manager.ViewportManager.set_camera_view`.
+* One `omni.replicator.core` render product (+ `rgb` annotator) is created per
+  distinct resolution; screenshots and video share one product when their
+  sizes match, so no redundant RTX contexts are allocated.
+* Frames are rendered on demand with `rep.orchestrator.step(delta_time=0.0)`,
+  which draws the current state **without advancing the timeline** -- physics
+  stepping (`World.step(render=False)` in headless mode) and capture
+  scheduling are fully separated.
+* Empty or uniform frames are detected and re-rendered; a persistent blank
+  frame raises an error instead of producing black images.
+* Video frames are streamed to an FFmpeg subprocess (`rawvideo` on stdin), so
+  memory use is bounded by the OS pipe. The file is written as
+  `simulation.mp4.part` and renamed only after FFmpeg exits successfully with at
+  least one frame; on any failure the partial file is deleted and the run exits
+  with code 3. `ffprobe` results (codec, size, fps, frame count, duration) are
+  stored in `metadata.json`.
+* Deprecated APIs (`omni.isaac.*`, the removed `isaacsim.sensors.camera.Camera`
+  wrapper) are not used.
+
+### Output directory structure
+
+```text
+~/sim_output/franka_20261021_161500/
+├── logs/
+│   ├── simulation.log      # everything the demo printed (Kit's own log stays in ~/.nvidia-omniverse/logs)
+│   ├── contacts.csv        # Franka: PhysX contact pairs (same columns as before)
+│   ├── events.csv          # Twin: timestamp,sensor,value,note (same columns as before)
+│   └── ffmpeg.log          # only with --record-video
+├── images/
+│   ├── initial.png
+│   ├── st1_complete.png ... st4_complete.png   # Franka milestones
+│   ├── final.png
+│   └── frame_000001.png ...                    # --capture-interval
+├── videos/
+│   └── simulation.mp4
+└── metadata.json
+```
+
+`metadata.json` records the demo, status (`completed`, `interrupted`,
+`output_failed`, `failed`), exit code, Isaac Sim version, user/host, ROS domain,
+start/end timestamps, simulation steps and simulated seconds, physics dt, all
+simulation and capture parameters, per-stage results (Franka `ST1`..`ST4`,
+final door angle; twin event counts and final sensor state), and the relative
+paths of every output file.
+
+CSV contents and schemas are unchanged; only their location moves into
+`logs/` when an output directory is in use.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Run completed. |
+| 1 | Simulation error (traceback in `logs/simulation.log`). |
+| 3 | Simulation ran but rendering/encoding failed (no partial MP4 is left behind). |
+| 130 | Interrupted with Ctrl-C (outputs are still finalised). |
+
+`python.sh` itself only reports 0 or 1 (it wraps the interpreter); the detailed
+code is always in `metadata.json` and is re-emitted by `run_headless.sh`.
+Non-zero exits use Isaac Sim 6's `SimulationApp.close(exit_code=...)`, which
+flushes stdio and terminates the process; the GPU context is released by the
+driver on exit.
+
+### Headless digital twin: control sources
+
+In headless mode there is no keyboard. The board is driven by, in order:
+
+1. **ROS 2 messages** on the unchanged topics `/task_board/{red_button,blue_button,slider,door}`
+   (`std_msgs/Bool`, `std_msgs/Float32`). The `rclpy` subscriber thread keeps
+   running; messages are applied on the simulation thread every step.
+2. **A scenario file** (`--scenario scenarios/demo.json`): timed events in
+   simulation steps (60 Hz physics by default, so step 180 = 3.0 s):
+
+   ```json
+   {
+     "settle_steps": 120,
+     "events": [
+       {"step": 30,  "sensor": "blue_button", "value": true},
+       {"step": 60,  "sensor": "blue_button", "value": false},
+       {"step": 100, "sensor": "slider",      "value": 0.8},
+       {"step": 180, "sensor": "door",        "value": 1.0}
+     ]
+   }
+   ```
+
+   Scenario events take the **same path as key presses**: they are published
+   on the ROS 2 topics and the twin's own subscriber applies them (so external
+   `ros2 topic echo` listeners see them too). Without ROS 2 they are applied
+   directly. The run ends `settle_steps` after the last event. Scenario files
+   are validated (known sensors, numeric steps/values) before the simulation
+   starts.
+3. **Built-in demo**: with neither `--scenario` nor an external ROS 2 publisher
+   detected within `--controller-wait` seconds (default 2 s), the twin replays
+   the same events as `scenarios/demo.json`. Use `--no-demo` for pure ROS 2
+   control (the loop is then paced to real time and stops at `--max-steps`,
+   default 3000).
+
+```bash
+# Terminal 1 (student): headless twin waiting for an external controller
+export ROS_DOMAIN_ID=13
+/data/isaac-sim/isaac-sim-6.0.1/python.sh taskboard_twin_keyboard.py \
+    --headless --no-demo --max-steps 3600 --record-video --output-dir ~/sim_output/twin_ros
+
+# Terminal 2 (same student, same ROS_DOMAIN_ID)
+source /opt/ros/jazzy/setup.bash
+export ROS_DOMAIN_ID=13
+python3 taskboard_ros_publisher.py --blue 1
+python3 taskboard_ros_publisher.py --slider 0.9 --door 1.0
+```
+
+### ROS 2 on a shared server
+
+ROS 2 discovers every node in the same DDS domain on the host (and the LAN).
+Seven students on one machine with the default domain would see and drive each
+other's boards. Give every student a **unique `ROS_DOMAIN_ID`** (0-101) and
+set it in **every** terminal (Isaac Sim and `ros2` CLI alike):
+
+```bash
+# ~/.bashrc of student3
+export ROS_DOMAIN_ID=13
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+```
+
+Suggested allocation: `student1`->11, `student2`->12, ..., `student7`->17.
+Wait for the twin to print `ROS 2 node 'taskboard_twin' active` before
+publishing; DDS discovery of a new publisher then takes well under a second
+(one-shot `ros2 topic pub --once` and `taskboard_ros_publisher.py` calls were
+verified against a running headless twin). The twin logs the rclpy location,
+RMW implementation and domain id it is using, which is the first thing to
+compare when messages do not arrive.
+Optionally add `export ROS_LOCALHOST_ONLY=1` to keep DDS traffic off the LAN
+entirely. No fixed TCP/UDP ports are opened by the demos; DDS picks its ports
+from the domain ID.
+
+### Multi-user notes
+
+* Assets are resolved relative to the repository (`Task_Board_physics.usd` next
+  to the scripts); `TASKBOARD_USD` overrides. No user home directories are
+  hard-coded.
+* Outputs go to `--output-dir` or `~/sim_output/...`; nothing is written into
+  the Isaac Sim installation or the shared repository. Shader caches, Kit logs
+  and extension data live in the user's own `~/.cache/ov`,
+  `~/.nvidia-omniverse` and `~/.local/share/ov`.
+* No root, `sudo`, or Docker group membership is needed.
+* The RTX 4090 has 24 GB. Measured on this server (Isaac Sim 6.0.1): the
+  headless Franka demo uses about 4.6 GB of GPU memory (physics only) and the
+  headless twin with a 1280x720 video about 3.1 GB; memory returns to idle
+  (~160 MB) when a run exits. Check `nvidia-smi` before starting, avoid several
+  rendering jobs at once (they slow each other down far more than physics-only
+  jobs), and keep one render product per run (the scripts already share one
+  between images and video when the resolutions match).
+
+### Retrieving results
+
+```bash
+# From your laptop
+scp -r student3@gpu-server:~/sim_output/franka_20261021_161500 ./
+rsync -avz --progress student3@gpu-server:~/sim_output/ ./sim_output/
+
+# Only the video and the metadata
+rsync -avz student3@gpu-server:'~/sim_output/*/videos/*.mp4' ./videos/
+```
+
+Validate a video on the server:
+
+```bash
+ffprobe -v error -select_streams v:0 \
+  -show_entries stream=codec_name,width,height,avg_frame_rate,nb_frames,duration \
+  -of default=noprint_wrappers=1 ~/sim_output/video/videos/simulation.mp4
+```
+
+### Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| `There was an error running python` right after start, log shows `Vulkan`/`RTX` errors | Another process may hold the GPU, or the driver is unhealthy. `nvidia-smi`; wait for other render jobs; try `--renderer RaytracedLighting`. |
+| CUDA/Vulkan out-of-memory, or `offscreen rendering produced empty/blank frames` | Too many simultaneous renders on the GPU, or a very large resolution. Lower `--video-width/--video-height`, run physics-only, or wait for other users' jobs. |
+| `FFmpeg is required for --record-video but was not found` | Install FFmpeg (`sudo apt install ffmpeg`) or put a static `ffmpeg` binary on `PATH`. |
+| `ffmpeg exited early` / exit code 3 | See `logs/ffmpeg.log`. Unsupported `--video-codec`? Use the default `libx264`. `h264_nvenc` needs an NVENC-capable driver. |
+| Run stops immediately with `reached --max-steps` | `--max-steps` is in simulation steps (60 per simulated second); the full Franka demo needs about 4100 steps. |
+| First run takes minutes before anything happens | RTX shader compilation into `~/.cache/ov`; subsequent starts are fast. |
+| `[twin] ROS 2 unavailable` | The `isaacsim.ros2.bridge` extension could not load its libraries. Check `ROS_DISTRO=jazzy`, `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`, and that `/opt/ros/jazzy` (if sourced) matches Isaac Sim's Python 3.12. |
+| Another student's `ros2 topic pub` moves your board | Both terminals share a DDS domain. Set a unique `ROS_DOMAIN_ID` everywhere. |
+| Ctrl-C leaves no video | Ctrl-C is handled: the video is finalised and status becomes `interrupted` (exit 130). A second Ctrl-C during finalisation aborts and removes the partial file. |
+| Output directory not writable | `--output-dir` must be in your home or another writable location; never the Isaac Sim installation or the shared repository. |
+
+Kit's own logs (renderer, extensions) are in
+`~/.nvidia-omniverse/logs/Kit/Isaac-Sim/6.0/`.
+
+### Validation status (Isaac Sim 6.0.1, RTX 4090, 2026-10-21)
+
+Executed successfully on the target server, headless over SSH with no display:
+
+| Test | Result |
+|---|---|
+| Franka ST1-ST4, headless, physics only | 4090 steps, ST1 SUCCESS (3.2 mm), ST4 SUCCESS (102.7 deg), `contacts.csv` identical in size to the graphical runs, exit 0 |
+| Franka ST1-ST4 with `--capture-images --capture-interval 500 --record-video` | 14 PNGs (initial, st1-st4_complete, final, 8 interval frames); MP4 h264 1280x720 30 fps, 2046 frames = 68.2 s (= 4090 steps / 60 Hz), exit 0 |
+| Twin, `--scenario scenarios/demo.json`, images + video | 600 steps, 8 events in `events.csv`, 301-frame 10.03 s MP4, exit 0 |
+| Twin, built-in demo fallback (no scenario, no external publisher) | control mode `demo`, 8 events, exit 0 |
+| Twin under external ROS 2 control (`--no-demo`), domain 0 and 42 | late-joining Python node matched in 0.1 s; `ros2 topic pub --once`, `taskboard_ros_publisher.py` one-shots and `--pulse-red` all logged |
+| Bad `--video-codec` | status `output_failed`, exit 3 via `run_headless.sh`, no partial MP4 left |
+| Ctrl-C during a video recording | final.png written, MP4 finalised (186 frames = 6.2 s for 370 steps), status `interrupted`, exit 130 |
+| GPU release | memory back to idle after every run |
+
+Not executed in this validation: **graphical mode** (no X display was reachable
+from the test account). The graphical code path is unchanged apart from the
+shared argument parsing and the optional capture hooks, which are inactive
+without `--capture-images` / `--record-video`.
 
 ## 1. Franka robot demo
 
@@ -155,6 +461,8 @@ The board components use PhysX joints, including the spring-loaded button, prism
 taskboard_contacts_press_then_slider_<timestamp>.csv
 ```
 
+With `--output-dir` (or `--headless`) the same CSV is written as `<output-dir>/logs/contacts.csv` with identical columns.
+
 Useful parameters near the top of the script include `BOARD_POS`, `DOOR_OPEN_DEG`, and the `D_ST*` phase durations.
 
 > **Startup camera framing.** The viewport opens already framed on the task board
@@ -162,6 +470,8 @@ Useful parameters near the top of the script include `BOARD_POS`, `DOOR_OPEN_DEG
 > manual zooming is needed. Override with `TASKBOARD_CAMERA_EYE="x,y,z"` and/or
 > `TASKBOARD_CAMERA_TARGET="x,y,z"` (defaults are derived from the board pose).
 > Set `TASKBOARD_SHOTS=<dir>` to save startup/ST4 validation screenshots.
+> For offscreen PNG/MP4 output in any mode use `--capture-images` / `--record-video`
+> (the capture camera follows the same framing and the ST4 close-up cut).
 
 
 > **Asset correction (cover handle):** the task-board USD was corrected so the
@@ -220,7 +530,9 @@ cd /data/eurobin/next-forge-sim2real-isaac-sim
 /data/isaac-sim/isaac-sim-6.0.1/python.sh taskboard_twin_keyboard.py
 ```
 
-Click the Isaac Sim viewport so that it has keyboard focus.
+Click the Isaac Sim viewport so that it has keyboard focus. (For servers without
+a display use `--headless` with a scenario file or ROS 2 control, see
+[Headless digital twin](#headless-digital-twin-control-sources).)
 
 | Key | Action |
 |---|---|
@@ -250,7 +562,7 @@ Useful parameters include `DOOR_OPEN_DEG`, `SLIDER_STEP`, `SLIDER_RAMP`, and `DO
 | `/task_board/slider` | `std_msgs/msg/Float32` | Slider position normalized to `0.0..1.0`. |
 | `/task_board/door` | `std_msgs/msg/Float32` | Door position normalized to `0.0..1.0`. |
 
-The same topic interface is used for keyboard events, ROS 2 test messages, and future micro-ROS messages from the physical task board.
+The same topic interface is used for keyboard events, scripted scenario events, ROS 2 test messages, and future micro-ROS messages from the physical task board. On a shared server set a unique `ROS_DOMAIN_ID` per user in every terminal (see [ROS 2 on a shared server](#ros-2-on-a-shared-server)).
 
 ### Terminal 1 — run the digital twin
 

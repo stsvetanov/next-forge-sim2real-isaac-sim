@@ -1,0 +1,14 @@
+{
+  "description": "Deterministic task-board demonstration: press the blue button, move the slider, open the door. Steps are simulation steps (60 Hz by default).",
+  "settle_steps": 120,
+  "events": [
+    {"step": 30, "sensor": "blue_button", "value": true},
+    {"step": 60, "sensor": "blue_button", "value": false},
+    {"step": 100, "sensor": "slider", "value": 0.8},
+    {"step": 180, "sensor": "door", "value": 1.0},
+    {"step": 300, "sensor": "red_button", "value": true},
+    {"step": 330, "sensor": "red_button", "value": false},
+    {"step": 400, "sensor": "slider", "value": 0.2},
+    {"step": 480, "sensor": "door", "value": 0.0}
+  ]
+}

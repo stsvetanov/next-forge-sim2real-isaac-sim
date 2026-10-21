@@ -16,7 +16,13 @@ What you should see in Isaac Sim:
 Run from Isaac Sim:
     ./python.sh /path/to/taskboard_franka_press.py
 
-Useful environment variable:
+Headless (no window; optional offscreen PNG/MP4 output, see README):
+    ./python.sh taskboard_franka_press.py --headless --output-dir ~/sim_output/franka
+    ./python.sh taskboard_franka_press.py --headless --capture-images --record-video \
+        --video-fps 30 --output-dir ~/sim_output/video
+    ./python.sh taskboard_franka_press.py --help
+
+Useful environment variable (legacy graphical runs):
     TASKBOARD_LOG_DIR=/data/isaac-sim/logs ./python.sh taskboard_franka_press.py
 
 Important notes:
@@ -34,16 +40,54 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-from isaacsim import SimulationApp
+# ---------------------------------------------------------------------------
+# Command line + output layout.  Parsed BEFORE SimulationApp so the --headless
+# flag is known when Kit starts (taskboard_runtime has no Isaac imports).
+# Without --headless / --output-dir / capture flags the script keeps its legacy
+# behaviour: a window, and a timestamped contact CSV next to the current dir.
+# ---------------------------------------------------------------------------
+import sys
 
-CONFIG = {"headless": False}
+from taskboard_runtime import (
+    EXIT_ERROR, EXIT_INTERRUPTED, EXIT_OK, EXIT_OUTPUT_FAILED,
+    ConsoleTee, RunMetadata, install_interrupt_handler, interrupt_requested,
+    parse_common_args, resolve_output, simulation_app_config, wants_capture,
+)
+
+
+def _add_franka_arguments(parser):
+    parser.add_argument(
+        "--done-hold-steps", type=int, default=120,
+        help="headless only: steps to hold the final pose after ST4 before exiting")
+
+
+ARGS = parse_common_args(
+    "Task board + Franka: ST1 button press, ST2 slider, ST3 probe retrieval, "
+    "ST4 cover opening, with PhysX contact logging.",
+    add_extra=_add_franka_arguments)
+OUTPUT = resolve_output(ARGS, "franka")
+CONSOLE_TEE = ConsoleTee(OUTPUT.simulation_log) if OUTPUT is not None else None
+
+from isaacsim import SimulationApp  # noqa: E402
+
+CONFIG = simulation_app_config(ARGS)
 simulation_app = SimulationApp(CONFIG)
+if CONSOLE_TEE is not None:
+    CONSOLE_TEE.reattach()   # Kit swapped sys.stdout/err during startup
+install_interrupt_handler()  # first Ctrl-C sets a flag checked between steps
+# Headless runs step physics only; rendering happens on demand through the
+# capture module when images/video are requested.
+RENDER_EACH_STEP = not CONFIG["headless"]
+METADATA = RunMetadata(OUTPUT, "franka", ARGS) if OUTPUT is not None else None
+RUN_STATE = {"step": 0, "sim_time": 0.0, "capture": None}
 
 import numpy as np  # noqa: E402
 from isaacsim.core.api import World  # noqa: E402
 from isaacsim.core.prims import RigidPrim  # noqa: E402
 from isaacsim.core.utils.rotations import euler_angles_to_quat  # noqa: E402
 from isaacsim.core.utils.stage import add_reference_to_stage  # noqa: E402
+
+from taskboard_capture import CaptureError, CaptureManager  # noqa: E402
 # ---------------------------------------------------------------------------
 # Franka backend detection (Isaac Sim 5.1 legacy vs Isaac Sim 6.x experimental)
 # ---------------------------------------------------------------------------
@@ -221,11 +265,17 @@ GRIPPER_PROBE_HALF_OPENING = 0.0065   # closed around the probe body
 TOOL_YAW_DEG = 0.0
 
 # Collision/contact logging.
-LOG_DIR = os.environ.get("TASKBOARD_LOG_DIR", os.getcwd())
-CONTACT_CSV = os.path.join(
-    LOG_DIR,
-    "taskboard_contacts_press_then_slider_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".csv",
-)
+if OUTPUT is not None:
+    # Headless / capture / --output-dir runs: fixed name inside <output>/logs.
+    LOG_DIR = str(OUTPUT.logs)
+    CONTACT_CSV = str(OUTPUT.contacts_csv)
+else:
+    # Legacy graphical runs: timestamped CSV in TASKBOARD_LOG_DIR (or the cwd).
+    LOG_DIR = os.environ.get("TASKBOARD_LOG_DIR", os.getcwd())
+    CONTACT_CSV = os.path.join(
+        LOG_DIR,
+        "taskboard_contacts_press_then_slider_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".csv",
+    )
 PRINT_EACH_UNIQUE_PAIR_ONCE = True
 PRINT_EVERY_CONTACT = False
 
@@ -1320,10 +1370,13 @@ def compute_startup_camera(board_center):
     offset RELATIVE to the board centre (an oblique elevated view over the
     robot's shoulder).  TASKBOARD_CAMERA_EYE, if set, is an ABSOLUTE eye.
     """
-    target = _parse_vec3_env("TASKBOARD_CAMERA_TARGET")
+    # Precedence: --camera-target/--camera-eye, then the environment, then defaults.
+    target = (np.asarray(ARGS.camera_target, dtype=float) if ARGS.camera_target
+              else _parse_vec3_env("TASKBOARD_CAMERA_TARGET"))
     if target is None:
         target = np.asarray(CAMERA_TARGET, dtype=float)
-    eye_abs = _parse_vec3_env("TASKBOARD_CAMERA_EYE")
+    eye_abs = (np.asarray(ARGS.camera_eye, dtype=float) if ARGS.camera_eye
+               else _parse_vec3_env("TASKBOARD_CAMERA_EYE"))
     if eye_abs is not None:
         eye = eye_abs
     else:
@@ -1387,6 +1440,18 @@ def main():
     world = World(stage_units_in_meters=1.0)
     world.scene.add_default_ground_plane()
     stage = world.stage
+    physics_dt = float(world.get_physics_dt())
+    if METADATA is not None:
+        METADATA.set("physics_dt", physics_dt)
+
+    # Offscreen capture (images / video).  Only a camera prim is created here;
+    # render products and the FFmpeg pipe are allocated in capture.start() once
+    # the startup framing is known.  Nothing is rendered when neither images nor
+    # video were requested.
+    capture = None
+    if OUTPUT is not None and wants_capture(ARGS):
+        capture = CaptureManager(ARGS, OUTPUT, stage, physics_dt, log=log)
+        RUN_STATE["capture"] = capture
 
     dome = UsdLux.DomeLight.Define(stage, "/World/DomeLight")
     dome.CreateIntensityAttr(1000.0)
@@ -1530,7 +1595,7 @@ def main():
 
     # Let the gripper pose settle visually.
     for _ in range(30):
-        world.step(render=not CONFIG["headless"])
+        world.step(render=RENDER_EACH_STEP)
 
     # Door rigid-body view + closed-state baseline for angle measurement.
     if door is not None:
@@ -1546,7 +1611,7 @@ def main():
     cam_api = None
     for _ in range(3):
         cam_api = apply_camera_view(cam_eye, cam_target)
-        world.step(render=not CONFIG["headless"])
+        world.step(render=RENDER_EACH_STEP)
     log("=" * 56)
     log("Startup camera:")
     log(f"   API                   : {cam_api}")
@@ -1554,6 +1619,10 @@ def main():
     log(f"   target                : {np.round(cam_target, 4).tolist()}")
     log("=" * 56)
     capture_viewport("00_startup")
+    if capture is not None:
+        capture.set_view(cam_eye, cam_target)
+        capture.start()
+        capture.milestone("initial")
 
     btn_view = RigidPrim(prim_paths_expr=button_path, name="btn_view")
     try:
@@ -1631,7 +1700,7 @@ def main():
         engage_tip = engage_tcp = engage_hover_tcp = None
 
     for _ in range(40):
-        world.step(render=not CONFIG["headless"])
+        world.step(render=RENDER_EACH_STEP)
 
     try:
         button_rest_z = float(btn_view.get_world_poses()[0][0][2])
@@ -1725,6 +1794,14 @@ def main():
     st4_lift_orient = None        # orientation for the current lift step
     st4_result = None             # "SUCCESS" / "FAILED" / "SKIPPED"
 
+    # Per-stage outcomes (also written to metadata.json) and screenshot hook.
+    task_results = {}
+
+    def milestone(name):
+        if capture is not None:
+            capture.milestone(name)
+
+    run_status = "failed"
     try:
         while simulation_app.is_running():
             if step < t1:
@@ -1871,6 +1948,12 @@ def main():
                             f"{BUTTON_SUCCESS_SINK_M * 1000:.1f} mm)"
                         )
                     log("ST1  -> RELEASE : retracting from the blue button")
+                    if measure_button:
+                        task_results["ST1"] = ("SUCCESS" if max_button_sink >= BUTTON_SUCCESS_SINK_M
+                                               else "FAIL")
+                    else:
+                        task_results["ST1"] = "UNMEASURED"
+                    milestone("st1_complete")
                 elif phase == "ST2_TRANSIT":
                     log("ST2  Match Slider to Screen : START")
                     log(
@@ -1887,6 +1970,8 @@ def main():
                 elif phase == "ST2_RELEASE":
                     log("ST2  RESULT: slider moved to target position")
                     log("ST2  -> RELEASE : retracting from slider")
+                    task_results["ST2"] = "COMPLETED"
+                    milestone("st2_complete")
                 elif phase == "ST3_TRANSIT":
                     log("ST3  Acquire Probe : START")
                     for pp in pin_paths:
@@ -1908,6 +1993,9 @@ def main():
                     log("ST3  -> LIFT : lifting the released probe clear of the board")
                 elif phase == "ST4_HOME":
                     log("ST4  Open Door : START (tool-assisted lever with the retrieved probe)")
+                    task_results["ST3"] = ("COMPLETED" if probe_grabbed
+                                           else ("SKIPPED" if probe_tool is None else "FAIL"))
+                    milestone("st3_complete")   # end of ST3 (probe lifted), before the ST4 camera cut
                     # The ST3-retrieved probe stays held and visible -- it is the
                     # lever.  (The ST1/ST2 pressing pin remains dropped from ST3.)
                     log("ST4  -> HOME : returning the arm to its home configuration "
@@ -1916,6 +2004,8 @@ def main():
                     # engagement point and the cover rotation without hiding the
                     # contact point.
                     st4_cam_api = apply_camera_view(ST4_CAMERA_EYE, ST4_CAMERA_TARGET)
+                    if capture is not None:
+                        capture.set_view(ST4_CAMERA_EYE, ST4_CAMERA_TARGET)
                     log(f"[ST4] camera -> door close-up (api={st4_cam_api}, "
                         f"eye={ST4_CAMERA_EYE.tolist()}, target={ST4_CAMERA_TARGET.tolist()})")
                     if door is not None:
@@ -1957,8 +2047,10 @@ def main():
                         st4_result = "SKIPPED"
                         log("ST4  RESULT: SKIPPED (no Door prim)")
                     log("ST4  -> RELEASE : detaching from the cover")
+                    task_results["ST4"] = st4_result or "UNKNOWN"
                 elif phase == "ST4_RETREAT":
                     log("ST4  -> RETREAT : lifting the probe clear of the open cover")
+                    milestone("st4_complete")   # cover released; gravity holds it open
                 elif phase == "DONE":
                     if door is not None:
                         log(f"ST1-ST4 DONE. ST4 result={st4_result}, "
@@ -1993,7 +2085,12 @@ def main():
             if probe_tool is not None and not probe_released:
                 probe_tool.update()
 
-            world.step(render=not CONFIG["headless"])
+            world.step(render=RENDER_EACH_STEP)
+            RUN_STATE["step"] = step + 1
+            RUN_STATE["sim_time"] = (step + 1) * physics_dt
+            if capture is not None:
+                # Interval screenshots and video frames due at this simulated time.
+                capture.on_step(step, RUN_STATE["sim_time"])
 
             if measure_button and phase == "ST1_PRESS":
                 sink = button_rest_z - float(btn_view.get_world_poses()[0][0][2])
@@ -2051,6 +2148,26 @@ def main():
 
             step += 1
 
+            if interrupt_requested():
+                run_status = "interrupted"
+                log("interrupted by user (Ctrl-C); finalising outputs")
+                break
+
+            # Deterministic termination, expressed in simulation steps.
+            if ARGS.max_steps is not None and step >= ARGS.max_steps:
+                log(f"reached --max-steps {ARGS.max_steps}; stopping (phase={phase})")
+                break
+            if CONFIG["headless"] and phase == "DONE" and step >= t19 + ARGS.done_hold_steps:
+                log(f"headless run complete after {step} steps; stopping")
+                break
+
+        if run_status != "interrupted":
+            run_status = "completed"
+    except KeyboardInterrupt:
+        # Ctrl-C is the documented way to leave the "holding final pose" state in
+        # graphical mode; outputs (CSV, video) are still finalised below.
+        run_status = "interrupted"
+        log("interrupted by user (Ctrl-C); finalising outputs")
     finally:
         if contact_file is not None:
             contact_file.flush()
@@ -2058,28 +2175,76 @@ def main():
             log(f"collision log saved: {CONTACT_CSV}")
         # Keep subscription referenced until shutdown.
         _ = contact_sub
-        simulation_app.close()
+        if METADATA is not None:
+            for key, value in task_results.items():
+                METADATA.set_result(key, value)
+            METADATA.set_result("final_phase", state["phase"])
+            if door is not None:
+                METADATA.set_result("final_door_angle_deg", round(door.door_angle_deg(), 2))
+            METADATA.set_output("contacts_csv", OUTPUT.relative(CONTACT_CSV))
+
+    # Finalise capture after the simulation block so an encoding failure is
+    # reported as an OUTPUT failure (exit code 3), distinct from a sim failure.
+    if capture is not None:
+        summary = capture.finish()
+        RUN_STATE["capture"] = None
+        if METADATA is not None:
+            METADATA.set_output("images", summary["images"])
+            METADATA.set_output("video", summary["video"])
+    return run_status
+
+
+def _abort_capture():
+    """Discard a partial video / release render products on the error path."""
+    cap = RUN_STATE.get("capture")
+    if cap is not None:
+        try:
+            cap.abort()
+        except Exception as exc:
+            log(f"(capture abort failed: {exc})")
+        RUN_STATE["capture"] = None
 
 
 if __name__ == "__main__":
-    # Guarantee SimulationApp.close() even if setup fails before main()'s own
-    # try/finally (e.g. robot creation or world.reset()).  main() closes the app
-    # on its normal path; this outer guard only fires if it raised beforehand.
-    # The traceback is printed BEFORE close() because Isaac Sim's fast-shutdown
-    # can terminate the process inside close() before Python re-raises.
+    # Lifecycle: run main(), record the outcome in metadata.json, close the
+    # console tee, then close Kit.  With Kit's fast shutdown the process ends
+    # inside close(); the exit code is passed through so a failed run is still
+    # visible to callers (python.sh reports 0 on success, 1 otherwise).
     import traceback as _traceback
 
+    exit_code = EXIT_OK
+    status = "failed"
     try:
-        main()
+        status = main()
+        if status == "interrupted":
+            exit_code = EXIT_INTERRUPTED
     except KeyboardInterrupt:
-        # Ctrl-C is the documented way to leave the "holding final pose" state.
-        print("[task] interrupted by user (Ctrl-C); shutting down cleanly",
-              flush=True)
+        print("[task] interrupted by user (Ctrl-C); shutting down cleanly", flush=True)
+        status, exit_code = "interrupted", EXIT_INTERRUPTED
+        _abort_capture()
+    except CaptureError as exc:
+        print(f"[task] OUTPUT FAILURE: {exc}", flush=True)
+        status, exit_code = "output_failed", EXIT_OUTPUT_FAILED
+        if METADATA is not None:
+            METADATA.add_error(str(exc))
+        _abort_capture()
     except Exception:
         print("[task] FATAL: unhandled exception during application lifecycle:",
               flush=True)
         _traceback.print_exc()
-        raise
+        status, exit_code = "failed", EXIT_ERROR
+        if METADATA is not None:
+            METADATA.add_error(_traceback.format_exc())
+        _abort_capture()
     finally:
+        if METADATA is not None:
+            METADATA.finish(status, exit_code, steps=RUN_STATE["step"],
+                            sim_time=RUN_STATE["sim_time"])
+            print(f"[task] metadata written: {OUTPUT.metadata_json}", flush=True)
+        print(f"[task] status={status} exit_code={exit_code} steps={RUN_STATE['step']}",
+              flush=True)
+        if CONSOLE_TEE is not None:
+            CONSOLE_TEE.close()
         if simulation_app.is_running():
-            simulation_app.close()
+            simulation_app.close(exit_code=exit_code)
+    sys.exit(exit_code)
