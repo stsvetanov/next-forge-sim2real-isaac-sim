@@ -132,10 +132,11 @@ except Exception as exc:
           f"isaacsim.ros2.bridge extension loads.")
 
 import numpy as np  # noqa: E402
-from pxr import Usd, UsdGeom, UsdLux, Gf  # noqa: E402
 from isaacsim.core.api import World  # noqa: E402
-from isaacsim.core.utils.stage import add_reference_to_stage  # noqa: E402
 
+from taskboard_board import (  # noqa: E402
+    BOARD_POS, CAMERA_EYE_OFFSET, CAMERA_TARGET, TaskBoardModel,
+)
 from taskboard_capture import CaptureError, CaptureManager  # noqa: E402
 
 _HAVE_INPUT = False
@@ -149,31 +150,10 @@ if not CONFIG["headless"]:
         print(f"[twin] keyboard interface unavailable: {exc}")
 
 # --------------------------------------------------------------------------- #
-# Config (matches the baked asset used by the robot demo)
+# Board geometry, part names and smoothing constants live in taskboard_board.py
+# (shared with the web interface).  Only the keyboard step size is local.
 # --------------------------------------------------------------------------- #
-# The asset ships in this repository and is resolved relative to this file;
-# TASKBOARD_USD overrides it (no hard-coded user directories).
-DEFAULT_BOARD_USD = REPO_DIR / "Task_Board_physics.usd"
-BOARD_PRIM = "/World/TaskBoard"
-BOARD_GEOM = "/World/TaskBoard/Geom"
-BOARD_POS = np.array([0.45, 0.0, 0.0795])
-
-RED_BUTTON_NAME = "tn__RedButton_i9"
-BLUE_BUTTON_NAME = "tn__BlueButton_kA"
-SLIDER_NAME = "Slider"
-DOOR_NAME = "Door"
-
-PRESS_DEPTH = 0.003     # how far a button visibly sinks (m)
-SLIDER_TRAVEL = 0.020   # full slider travel along board Y (m)
 SLIDER_STEP = 0.12      # slider target change per Left/Right key event (fraction)
-SLIDER_RAMP = 0.05      # slider smoothing per frame (fraction)
-DOOR_OPEN_DEG = 70.0    # door open angle; negate if it opens the wrong way
-DOOR_RAMP = 0.04        # door smoothing per frame (fraction)
-
-# Startup camera framing (board only -- no robot in this demo).  Overridable
-# with --camera-eye/--camera-target or TASKBOARD_CAMERA_EYE/TASKBOARD_CAMERA_TARGET.
-CAMERA_EYE_OFFSET = np.array([-0.28, -0.40, 0.34])   # relative to the board centre
-CAMERA_TARGET = np.array([0.45, 0.0, 0.09])
 
 if OUTPUT is not None:
     LOG_DIR = str(OUTPUT.logs)
@@ -201,34 +181,6 @@ DEMO_SCENARIO = {
 
 def now_iso():
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="milliseconds")
-
-
-def resolve_board_usd():
-    configured = os.environ.get("TASKBOARD_USD")
-    if configured:
-        path = Path(configured).expanduser().resolve()
-        source = "TASKBOARD_USD override"
-    else:
-        path = DEFAULT_BOARD_USD
-        source = "repository-local default"
-    if not path.is_file():
-        raise FileNotFoundError(
-            f"Task-board USD asset not found: {path} ({source}). "
-            "Set TASKBOARD_USD only to use an alternative asset.")
-    print(f"[twin] board USD ({source}): {path}")
-    return str(path)
-
-
-def find_child(root, name):
-    for prim in Usd.PrimRange(root):
-        if prim.GetName() == name:
-            return prim
-    return None
-
-
-def bbox_range(prim):
-    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
-    return cache.ComputeWorldBound(prim).ComputeAlignedRange()
 
 
 def _parse_vec3_env(name):
@@ -312,39 +264,6 @@ def load_scenario(path_or_dict, label):
 
 
 # --------------------------------------------------------------------------- #
-# Kinematic part: mirror one board part by overwriting one transform op/frame.
-# A digital twin reflects external truth, so the parts are posed directly (no
-# physics) from the incoming sensor state -- deterministic and never explodes.
-# --------------------------------------------------------------------------- #
-class KinematicPart:
-    def __init__(self, prim, label):
-        self.prim = prim
-        self.label = label
-        xc = UsdGeom.XformCache()
-        self.W0 = xc.GetLocalToWorldTransform(prim)             # rest world pose
-        self.Mp_inv = xc.GetLocalToWorldTransform(prim.GetParent()).GetInverse()
-        xf = UsdGeom.Xformable(prim)
-        xf.ClearXformOpOrder()
-        self.op = xf.AddTransformOp()
-        self._set_world(self.W0)
-
-    def _set_world(self, W):
-        self.op.Set(W * self.Mp_inv)
-
-    def translate(self, t):
-        T = Gf.Matrix4d(1.0)
-        T.SetTranslate(Gf.Vec3d(float(t[0]), float(t[1]), float(t[2])))
-        self._set_world(self.W0 * T)
-
-    def rotate_about(self, hinge, axis, deg):
-        h = Gf.Vec3d(float(hinge[0]), float(hinge[1]), float(hinge[2]))
-        Tn = Gf.Matrix4d(1.0); Tn.SetTranslate(-h)
-        R = Gf.Matrix4d(1.0); R.SetRotate(Gf.Rotation(Gf.Vec3d(*axis), float(deg)))
-        Tp = Gf.Matrix4d(1.0); Tp.SetTranslate(h)
-        self._set_world(self.W0 * (Tn * R * Tp))
-
-
-# --------------------------------------------------------------------------- #
 def main():
     print("=" * 64)
     print("Task Board DIGITAL TWIN (keyboard / ROS 2 / scenario -> board, micro-ROS style)")
@@ -363,32 +282,8 @@ def main():
         capture = CaptureManager(ARGS, OUTPUT, stage, physics_dt, log=print)
         RUN_STATE["capture"] = capture
 
-    UsdLux.DomeLight.Define(stage, "/World/DomeLight").CreateIntensityAttr(1000.0)
-    UsdLux.DistantLight.Define(stage, "/World/KeyLight").CreateIntensityAttr(300.0)
-
-    wrapper = UsdGeom.Xform.Define(stage, BOARD_PRIM)
-    UsdGeom.Xformable(wrapper.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(*BOARD_POS.tolist()))
-    add_reference_to_stage(usd_path=resolve_board_usd(), prim_path=BOARD_GEOM)
-
-    root = stage.GetPrimAtPath(BOARD_GEOM)
-
-    def need(name):
-        p = find_child(root, name)
-        if not (p and p.IsValid()):
-            raise RuntimeError(f"part '{name}' not found under {BOARD_GEOM}")
-        return p
-
-    red = KinematicPart(need(RED_BUTTON_NAME), "red_button")
-    blue = KinematicPart(need(BLUE_BUTTON_NAME), "blue_button")
-    slider = KinematicPart(need(SLIDER_NAME), "slider")
-    door_prim = need(DOOR_NAME)
-    door = KinematicPart(door_prim, "door")
-
-    # Door hinge: board X axis at the door's -Y edge (the door swings up).
-    dr = bbox_range(door_prim)
-    dmn, dmx = dr.GetMin(), dr.GetMax()
-    hinge_world = np.array([(dmn[0] + dmx[0]) / 2.0, dmn[1], (dmn[2] + dmx[2]) / 2.0])
-    print(f"[twin] door hinge at world {np.round(hinge_world, 4)}")
+    # Lights, board reference, part lookup and door hinge (shared with the web UI).
+    board = TaskBoardModel(stage, log=print)
 
     world.reset()
 
@@ -407,13 +302,8 @@ def main():
     # ---- sensor state ---------------------------------------------------- #
     # 'target' is what the (physical) board reports; 'actual' is the smoothed
     # value we render. Buttons are momentary so they snap.
-    state = {
-        "running": True,
-        "red_button": 0, "blue_button": 0,
-        "slider_target": 0.5, "slider_actual": 0.5,   # 0..1, 0.5 = centred
-        "door_target": 0.0, "door_actual": 0.0,        # 0 closed .. 1 open
-        "events": 0,
-    }
+    state = board.state   # red/blue_button, slider_target/actual, door_target/actual
+    state.update({"running": True, "events": 0})
 
     # ---- event log ------------------------------------------------------- #
     try:
@@ -672,18 +562,9 @@ def main():
                     break
                 emit(sensor, value, note)
 
-            # Smooth the slowly-moving sensors toward their reported value.
-            for key in ("slider", "door"):
-                a, t = state[f"{key}_actual"], state[f"{key}_target"]
-                ramp = SLIDER_RAMP if key == "slider" else DOOR_RAMP
-                state[f"{key}_actual"] = a + float(np.clip(t - a, -ramp, ramp))
-
-            # Pose every part from the current sensor state.
-            red.translate((0.0, 0.0, -PRESS_DEPTH * state["red_button"]))
-            blue.translate((0.0, 0.0, -PRESS_DEPTH * state["blue_button"]))
-            slider.translate((0.0, (state["slider_actual"] - 0.5) * SLIDER_TRAVEL, 0.0))
-            door.rotate_about(hinge_world, (1.0, 0.0, 0.0),
-                              state["door_actual"] * DOOR_OPEN_DEG)
+            # Smooth the slowly-moving sensors toward their reported value and
+            # pose every part from the current sensor state.
+            board.update()
 
             t_step = time.monotonic()
             world.step(render=RENDER_EACH_STEP)

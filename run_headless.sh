@@ -3,11 +3,13 @@
 #
 #   ./run_headless.sh franka [extra args...]      # Franka ST1-ST4 demo
 #   ./run_headless.sh twin   [extra args...]      # scripted digital twin (scenarios/demo.json)
+#   ./run_headless.sh web    [extra args...]      # web interface: camera stream + board controls
 #   ./run_headless.sh <script.py> [extra args...] # any repository script
 #
 # Examples:
 #   ./run_headless.sh franka --capture-images --record-video --output-dir ~/sim_output/run1
 #   ./run_headless.sh twin --scenario scenarios/demo.json --record-video
+#   ./run_headless.sh web --port 8080            # then: ssh -L 8080:localhost:8080 <user>@gpu-server
 #
 # Environment:
 #   ISAAC_SIM_ROOT   Isaac Sim installation (default: /data/isaac-sim/isaac-sim-6.0.1)
@@ -37,8 +39,9 @@ target="$1"; shift
 case "$target" in
     franka) script="taskboard_franka_press.py"; name="franka" ;;
     twin)   script="taskboard_twin_keyboard.py"; name="twin" ;;
+    web)    script="taskboard_web_server.py"; name="web" ;;
     *.py)   script="$target"; name="$(basename "${target%.py}")" ;;
-    *) echo "run_headless.sh: unknown target '$target' (use franka, twin, or a .py file)" >&2; exit 1 ;;
+    *) echo "run_headless.sh: unknown target '$target' (use franka, twin, web, or a .py file)" >&2; exit 1 ;;
 esac
 
 # Default scenario for the twin unless the caller chose one (or asked for pure ROS control).

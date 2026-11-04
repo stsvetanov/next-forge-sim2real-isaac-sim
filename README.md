@@ -42,10 +42,12 @@ The original implementation and commands for Isaac Sim 5.1 are retained below fo
 | `taskboard_franka_press.py` | Franka manipulation demo covering the ST1–ST4 task sequence. |
 | `taskboard_twin_keyboard.py` | Keyboard- and ROS 2-driven digital twin that reflects external sensor events and writes an event log. |
 | `taskboard_ros_publisher.py` | Helper ROS 2 publisher for interactive and one-shot testing of the task-board topics. |
+| `taskboard_web_server.py` | Web interface for headless runs: live MJPEG stream of the main camera plus buttons for the board (red/blue button, slider, door), camera presets, scenario replay, pause, snapshots. |
+| `taskboard_board.py` | Kinematic task-board model (part lookup, door hinge, sensor smoothing) shared by the keyboard/ROS 2 twin and the web interface. Import after `SimulationApp`. |
 | `taskboard_runtime.py` | Shared CLI (`--headless`, capture, video options), output-directory layout, console log tee, and `metadata.json` writer. No Isaac Sim imports. |
 | `taskboard_capture.py` | Offscreen RTX capture: dedicated USD camera, Replicator render product + RGB annotator, PNG writer, FFmpeg H.264 streaming recorder. |
 | `scenarios/demo.json` | Deterministic timed task-board events for the headless digital twin. |
-| `run_headless.sh` | Convenience launcher: `./run_headless.sh franka|twin [options]`. |
+| `run_headless.sh` | Convenience launcher: `./run_headless.sh franka|twin|web [options]`. |
 
 ## Requirements
 
@@ -149,7 +151,8 @@ option the CSV files go to `<output-dir>/logs/`.
 ## Headless operation (shared GPU server over SSH)
 
 The demos run without a desktop, X11 forwarding, VNC, or any interactive
-viewport. Headless mode uses Isaac Sim's standalone `SimulationApp` with
+viewport. For interactive use there is a browser front end, see
+[Web interface](#web-interface-live-camera--board-controls-in-the-browser). Headless mode uses Isaac Sim's standalone `SimulationApp` with
 `headless=True`; physics is stepped without rendering, and the RTX renderer is
 used **only** when screenshots or a video are requested (offscreen, through a
 dedicated capture camera and a Replicator render product -- no desktop
@@ -200,6 +203,73 @@ tail -f ~/franka_run.log
 
 > The first headless start on a new account compiles RTX shaders into
 > `~/.cache/ov` and can take a few minutes; later starts take ~15-30 s.
+
+### Web interface (live camera + board controls in the browser)
+
+`taskboard_web_server.py` is the interactive counterpart of the scripted
+headless runs: it starts the digital twin headless and serves a web page with
+the **main camera as a live MJPEG stream** and **buttons for the board**. No
+X11, VNC or desktop is involved; frames come from the same offscreen RTX
+capture camera that `--record-video` uses.
+
+```bash
+cd /data/eurobin/next-forge-sim2real-isaac-sim
+export ROS_DOMAIN_ID=13
+/data/isaac-sim/isaac-sim-6.0.1/python.sh taskboard_web_server.py --port 8080
+#   or:  ./run_headless.sh web --port 8080
+```
+
+The server binds to `127.0.0.1` by default. From a laptop, forward the port
+through SSH and open <http://localhost:8080/>:
+
+```bash
+ssh -L 8080:localhost:8080 student3@gpu-server
+```
+
+(`--host 0.0.0.0` exposes the page on the network instead; anyone who can
+reach the port can then drive the board.)  The page can be opened while Isaac
+Sim is still starting; it shows "starting ..." until the first frame arrives
+(a few seconds, or minutes on the first start of an account while RTX shaders
+compile).
+
+The page offers:
+
+* **Red / blue button** -- hold (press and release like the physical button) or tap (press + automatic release after 15 steps).
+* **Slider** -- range control, step buttons, min/centre/max.
+* **Door** -- open / close and a partial-angle range control.
+* **Camera** -- orbit left/right, higher/lower, zoom, and presets (default, top, front, buttons, slider, door). The presets are computed from the asset geometry.
+* **Simulation** -- pause/resume, reset all sensors, replay a scenario from `scenarios/*.json` (events are scheduled relative to the current step), save a snapshot PNG, shut the server down.
+* **State and event log** -- reported vs. rendered sensor values, step / simulated time, stream fps, viewers, ROS 2 status, and the same `timestamp,sensor,value,note` events that go to `logs/events.csv`.
+* Keyboard shortcuts identical to `taskboard_twin_keyboard.py` (`1`/`2` hold the buttons, arrows move the slider / door, `R` resets, `Space` pauses).
+
+Options: `--port` (8080), `--host` (127.0.0.1), `--stream-fps` (15; frames
+are only rendered at that rate while a browser is connected, 1 fps otherwise),
+`--stream-width/--stream-height` (960x540), `--jpeg-quality` (80), `--no-ros`,
+plus the common `--camera-eye/--camera-target`, `--renderer`, `--max-steps`,
+`--output-dir`, and the capture options (`--record-video`, `--capture-images`)
+which record the session from the same camera the page shows.
+
+ROS 2 works as in the twin: web events are published on
+`/task_board/{red_button,blue_button,slider,door}` and messages received on
+those topics (e.g. from `taskboard_ros_publisher.py` or a physical board
+bridge) move the board and appear in the page's event log with note `ros`.
+
+The HTTP API behind the page is plain JSON and can be scripted:
+
+```bash
+curl -s localhost:8080/api/state
+curl -s -X POST localhost:8080/api/sensor -H 'Content-Type: application/json' -d '{"sensor":"door","value":1.0}'
+curl -s -X POST localhost:8080/api/pulse  -H 'Content-Type: application/json' -d '{"sensor":"red_button","steps":15}'
+curl -s -X POST localhost:8080/api/camera -H 'Content-Type: application/json' -d '{"preset":"door"}'
+curl -s -X POST localhost:8080/api/scenario -H 'Content-Type: application/json' -d '{"name":"demo"}'
+curl -s localhost:8080/frame.jpg -o frame.jpg          # single frame; /stream.mjpg is the stream
+```
+
+Measured on the RTX 4090: a 960x540 stream at 15 fps uses about 4.2 GB of GPU
+memory and roughly 60 % of one CPU core; the simulation keeps real-time pacing
+(60 Hz physics) while streaming. Run it under `tmux` or `nohup` so an SSH drop
+does not stop it; the **Shut down server** button (or `POST /api/shutdown`)
+ends the run cleanly and writes `metadata.json`.
 
 ### Command-line options (both demos)
 
