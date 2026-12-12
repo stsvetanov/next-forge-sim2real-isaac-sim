@@ -2,6 +2,14 @@
 
 NVIDIA Isaac Sim digital-twin and manipulation demos for the Robothon TBv2023 task board, developed as part of the NEXT-FORGE sim-to-real work.
 
+<p align="center">
+  <img src="docs/media/franka_demo.gif" alt="Franka robot pressing the button, moving the slider, retrieving the probe and prying the door open" width="49%">
+  <img src="docs/media/web_interface.gif" alt="Browser interface streaming the headless digital twin while buttons, slider, door and camera are operated" width="49%">
+</p>
+<p align="center">
+  <em>Left: Franka ST1&ndash;ST4 sequence (4&times; speed, rendered headless). Right: the browser interface driving the headless digital twin over SSH.</em>
+</p>
+
 The repository demonstrates three complementary modes:
 
 1. a Franka robot performing a task-board sequence: press a button, move the slider, retrieve the probe, and open the door;
@@ -225,6 +233,8 @@ through SSH and open <http://localhost:8080/>:
 ```bash
 ssh -L 8080:localhost:8080 student3@gpu-server
 ```
+
+![Web interface: live camera stream with board, camera and simulation controls](docs/media/web_interface.jpg)
 
 (`--host 0.0.0.0` exposes the page on the network instead; anyone who can
 reach the port can then drive the board.)  The page can be opened while Isaac
@@ -524,6 +534,12 @@ The Franka robot executes:
 - ST2 — move the slider to a target position;
 - ST3 — drop the pressing pin and retrieve the `Probe` from its holder;
 - ST4 — use the retrieved probe as a lever, sliding its tip under the cover's free edge and prying the hinged cover open past vertical.
+
+| ST1 — press button | ST2 — move slider | ST3 — retrieve probe | ST4 — pry door open |
+|---|---|---|---|
+| ![ST1 complete](docs/media/franka_st1_complete.jpg) | ![ST2 complete](docs/media/franka_st2_complete.jpg) | ![ST3 complete](docs/media/franka_st3_complete.jpg) | ![ST4 complete](docs/media/franka_st4_complete.jpg) |
+
+*Frames from `--capture-images` (`images/st1_complete.png` ... `st4_complete.png`) of a headless run.*
 
 The board components use PhysX joints, including the spring-loaded button, prismatic slider, and the cover hinge. PhysX contact pairs are logged to:
 
